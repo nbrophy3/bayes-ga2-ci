@@ -22,7 +22,24 @@ export { potKey };
 // Callers get a fresh `cards` copy each time, exactly as before.
 const KEY_MEMO = new Map();
 
+// belief -> sorted entries. Beliefs are not changed after they are built, and the
+// same belief is ranked many times per decision (look scores per candidate), so the
+// sort runs once; callers still get fresh entry objects and fresh `cards` arrays.
+const ENTRY_MEMO = new WeakMap();
+
 export function potEntries(belief) {
+  const memo = ENTRY_MEMO.get(belief);
+  if (memo && memo.potCounts === belief.potCounts && memo.n === (belief.potCounts ? belief.potCounts.size : -1) && memo.total === belief.totalWeight) {
+    const src = memo.out, out = new Array(src.length);
+    for (let i = 0; i < src.length; i++) { const e = src[i]; out[i] = { cards: e.cards.slice(), w: e.w, p: e.p, key: e.key }; }
+    return out;
+  }
+  const out = potEntriesRaw(belief);
+  if (out.length) ENTRY_MEMO.set(belief, { potCounts: belief.potCounts, n: belief.potCounts.size, total: belief.totalWeight, out: out.map((e) => ({ ...e, cards: e.cards.slice() })) });
+  return out;
+}
+
+function potEntriesRaw(belief) {
   const out = [];
   const total = belief.totalWeight || 0;
   if (!total || !belief.potCounts) return out;

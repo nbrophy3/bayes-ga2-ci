@@ -246,35 +246,63 @@ export function readWorldWeight(rctx, pot, handUnknown, slots) {
     if (all) return 0;
   }
   let w = 1;
+  const pk = potRankKey(pot);
   for (const ev of rctx.events) {
     if (ev.kind === "guess") {
       // From its view: P(X is our face-down) = 1/F for X it cannot see, else 0.
-      let F = 0;
-      for (const r of VALID_LIST[ev.q]) F += ev.myRank[r];
-      for (const id of pot) if (VALID[ev.q][CARD_RANK[id]]) F += 1;
-      const N = 2 * VALID_LIST[ev.q].length;
-      const p = F > 0 ? 1 / F : 0;
-      const sFree = p * 0.9 - (1 - p) * 0.35;
-      const sKnown = -0.35;
-      const eF = Math.exp(ev.beta * sFree), eK = Math.exp(ev.beta * sKnown);
+      // The two multipliers depend on the pot only through its ranks (cached per key).
+      let gm = ev.lastKey === pk ? ev.lastG : null;
+      if (!gm) {
+        if (!ev.gcache) ev.gcache = new Map();
+        gm = ev.gcache.get(pk);
+        if (!gm) {
+          let F = 0;
+          for (const r of VALID_LIST[ev.q]) F += ev.myRank[r];
+          for (const id of pot) if (VALID[ev.q][CARD_RANK[id]]) F += 1;
+          const N = 2 * VALID_LIST[ev.q].length;
+          const p = F > 0 ? 1 / F : 0;
+          const sFree = p * 0.9 - (1 - p) * 0.35;
+          const sKnown = -0.35;
+          const eF = Math.exp(ev.beta * sFree), eK = Math.exp(ev.beta * sKnown);
+          const denom = F * eF + (N - F) * eK;
+          // N * (.)/denom = 1 at beta 0, O(1) otherwise.
+          gm = [(N * eK) / denom, (N * eF) / denom];
+          ev.gcache.set(pk, gm);
+        }
+        ev.lastKey = pk; ev.lastG = gm;
+      }
       const xFree = ev.xUnknown ? pot.includes(ev.x) : ev.xFreeConst;
-      const denom = F * eF + (N - F) * eK;
-      // N * (.)/denom = 1 at beta 0, O(1) otherwise.
-      w *= (N * (xFree ? eF : eK)) / denom;
+      w *= xFree ? gm[1] : gm[0];
       continue;
     }
-    const t = expTable(ev, pot);
-    // Opponent's hand just before this decision, in this world.
+    let t;
+    if (ev.lastKey === pk) t = ev.lastT; else { t = expTable(ev, pot); ev.lastKey = pk; ev.lastT = t; }
+    // Opponent's hand just before this decision, in this world (same summation order as v1).
     let sum = 0, n = 0;
-    const add = (id) => {
-      if (!id) return;
+    const resp = ev.kind === "respond";
+    for (let i = 0; i < handUnknown.length; i++) {
+      const id = handUnknown[i];
+      if (!id) continue;
       const v = t[CARD_RANK[id]];
-      if (ev.kind === "respond" && v === 0) return;
+      if (resp && v === 0) continue;
       sum += v; n += 1;
-    };
-    for (const id of handUnknown) add(id);
-    for (const id of ev.oppKnown) add(id);
-    for (const sid of ev.laterSlots) add(slots[sid]);
+    }
+    const ok = ev.oppKnown || [];
+    for (let i = 0; i < ok.length; i++) {
+      const id = ok[i];
+      if (!id) continue;
+      const v = t[CARD_RANK[id]];
+      if (resp && v === 0) continue;
+      sum += v; n += 1;
+    }
+    const ls = ev.laterSlots;
+    for (let i = 0; i < ls.length; i++) {
+      const id = slots[ls[i]];
+      if (!id) continue;
+      const v = t[CARD_RANK[id]];
+      if (resp && v === 0) continue;
+      sum += v; n += 1;
+    }
     const chosen = ev.chosen ?? (ev.slotOf != null ? slots[ev.slotOf] : null);
     if (!chosen || !(sum > 0)) continue;
     w *= (n * t[CARD_RANK[chosen]]) / sum; // n/sum normalizes to 1 at beta 0
