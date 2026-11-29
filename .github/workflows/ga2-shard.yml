@@ -1,0 +1,27 @@
+# Runs one GA2 eval shard. Dispatched by src/ga2/remoteTransports.js (GithubActionsTransport).
+# Public-repo only; contains no secrets (uses the job's own GITHUB_TOKEN to move release assets).
+name: ga2-shard
+on:
+  workflow_dispatch:
+    inputs:
+      asset_in: { description: "input asset name on release ga2-shards", required: true }
+      asset_out: { description: "output asset name", required: true }
+      workers: { description: "worker threads", default: "4" }
+permissions:
+  contents: write
+jobs:
+  shard:
+    runs-on: ubuntu-latest   # 4 vCPU / 16 GB x64 on public repos
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.22.1" }
+      - name: run shard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download ga2-shards -p "${{ inputs.asset_in }}" -D "$RUNNER_TEMP"
+          node scripts/ci-shard.mjs "$RUNNER_TEMP/${{ inputs.asset_in }}" "$RUNNER_TEMP/${{ inputs.asset_out }}" "${{ inputs.workers }}"
+          gh release upload ga2-shards "$RUNNER_TEMP/${{ inputs.asset_out }}" --clobber
