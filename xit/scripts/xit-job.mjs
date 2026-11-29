@@ -23,6 +23,7 @@ function writeGz(p, obj) {
 
 // ---------- thread pool ----------
 function pool(tasks, threads, kind, extra = {}) {
+  L.setGenomeTable(extra.genomes || {});
   if (threads <= 1 || tasks.length <= 1) {
     return Promise.resolve(tasks.map((t) => doTask(kind, t, extra)));
   }
@@ -61,6 +62,7 @@ function doTask(kind, t, extra) {
 }
 
 if (!isMainThread) {
+  L.setGenomeTable((workerData.extra && workerData.extra.genomes) || {});
   parentPort.on("message", ({ i, task }) => {
     let r;
     try { r = doTask(workerData.kind, task, workerData.extra); } catch (e) { r = { error: String(e && e.stack || e) }; }
@@ -91,7 +93,7 @@ async function main() {
 
 async function seriesJob(job, threads) {
   const tasks = job.tasks.map((t) => ({ region: job.region, subject: t.subject || job.subjects[t.s], ...t }));
-  const res = await pool(tasks, threads, "series");
+  const res = await pool(tasks, threads, "series", { genomes: job.genomes || {} });
   return { results: res.map((r, i) => ({ s: job.tasks[i].s, ...r })) };
 }
 
@@ -103,7 +105,7 @@ async function exitGen(job, threads) {
   const samples = [];
   // Chunks so the deadline is respected.
   for (let i = 0; i < tasks.length && Date.now() < deadline; i += threads * 2) {
-    const part = await pool(tasks.slice(i, i + threads * 2), threads, "exit-gen");
+    const part = await pool(tasks.slice(i, i + threads * 2), threads, "exit-gen", { genomes: job.genomes || {} });
     for (const r of part) {
       if (r.error) { out.push({ error: r.error }); continue; }
       for (const s of r.samples) samples.push(s);
@@ -180,14 +182,17 @@ async function exploitJob(job, threads) {
   let best = null;
   const evalPop = async (members, seedBase, withPg) => {
     const tasks = [];
+    const genomes = {};
+    members.forEach((m, mi) => { genomes[`m${mi}`] = m.genome; });
+    targets.forEach((t, ti) => { genomes[`t${ti}`] = t.genome; });
     members.forEach((m, mi) => {
       targets.forEach((t, ti) => {
         for (let k = 0; k < nPer; k++) {
-          tasks.push({ mi, region: job.region, subject: { kind: "net", genome: m.genome }, opp: { kind: "net", genome: t.genome }, seed: seedBase + ti * 1000 + (k >> 1), startingFirst: k & 1 });
+          tasks.push({ mi, region: job.region, subject: { kind: "net", ref: `m${mi}` }, opp: { kind: "net", ref: `t${ti}` }, seed: seedBase + ti * 1000 + (k >> 1), startingFirst: k & 1 });
         }
       });
     });
-    const res = await pool(tasks, threads, withPg ? "pg" : "series");
+    const res = await pool(tasks, threads, withPg ? "pg" : "series", { genomes });
     const fit = members.map(() => ({ w: 0, n: 0, pg: [] }));
     res.forEach((r, i) => {
       const f = fit[tasks[i].mi];
@@ -224,10 +229,13 @@ async function exploitJob(job, threads) {
   const finals = pop.slice(0, keep);
   const nTest = job.testSeries || 100;
   const tasks = [];
+  const genomes = {};
+  finals.forEach((m, mi) => { genomes[`m${mi}`] = m.genome; });
+  targets.forEach((t, ti) => { genomes[`t${ti}`] = t.genome; });
   finals.forEach((m, mi) => targets.forEach((t, ti) => {
-    for (let k = 0; k < nTest; k++) tasks.push({ mi, ti, region: job.region, subject: { kind: "net", genome: m.genome }, opp: { kind: "net", genome: t.genome }, seed: (job.testSeedBase || 8_800_000) + ti * 10_000 + (k >> 1), startingFirst: k & 1 });
+    for (let k = 0; k < nTest; k++) tasks.push({ mi, ti, region: job.region, subject: { kind: "net", ref: `m${mi}` }, opp: { kind: "net", ref: `t${ti}` }, seed: (job.testSeedBase || 8_800_000) + ti * 10_000 + (k >> 1), startingFirst: k & 1 });
   }));
-  const res = await pool(tasks, threads, "series");
+  const res = await pool(tasks, threads, "series", { genomes });
   const tab = finals.map(() => targets.map(() => ({ w: 0, l: 0, h: 0, n: 0 })));
   res.forEach((r, i) => {
     const c = tab[tasks[i].mi][tasks[i].ti];

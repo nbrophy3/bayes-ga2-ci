@@ -44,10 +44,24 @@ function genomeOf(packed) {
 }
 
 /** spec: {kind:"net", genome} | {kind:"search", genome, config} | {kind:"<heuristic>"} */
+let TABLE = {};
+/** Genome table for {ref} specs (set once per worker thread). */
+export function setGenomeTable(t) {
+  TABLE = t || {};
+}
+function gOf(spec) {
+  if (spec.ref != null) {
+    const p = TABLE[spec.ref];
+    if (!p) throw new Error(`missing genome ref ${spec.ref}`);
+    return genomeOf(p);
+  }
+  return genomeOf(spec.genome);
+}
+
 export function descOf(spec, onSearch = null) {
-  if (spec.kind === "net") return { kind: "net", genome: genomeOf(spec.genome) };
+  if (spec.kind === "net") return { kind: "net", genome: gOf(spec) };
   if (spec.kind === "search") {
-    const g = genomeOf(spec.genome);
+    const g = gOf(spec);
     return { kind: "custom", make: (match) => searchChooser(g, match, { config: spec.config || {}, onSearch }) };
   }
   return { kind: spec.kind };
@@ -89,7 +103,15 @@ export function runSeriesPg(task) {
   const s0 = descOf(task.subject);
   const s1 = descOf(task.opp);
   const r = playSeries(task.seed, s0, s1, task.region, { startingFirst: task.startingFirst || 0, pg: true, pgCredit: "series" });
-  return { ...seriesOutcome(r), pg: r.pg || [] };
+  // Keep at most 8 decisions per series (uniform, seeded) so a generation's PG data stays small.
+  let pg = r.pg || [];
+  if (pg.length > 8) {
+    const rr = makeRng((task.seed ^ 0x2545f491) >>> 0);
+    pg = pg.slice();
+    for (let i = pg.length - 1; i > 0; i--) { const j = Math.floor(rr() * (i + 1)); [pg[i], pg[j]] = [pg[j], pg[i]]; }
+    pg = pg.slice(0, 8);
+  }
+  return { ...seriesOutcome(r), pg };
 }
 
 export function pgUpdate(genome, pg, seed) {
