@@ -1,0 +1,35 @@
+# A/B arm of a training-flag experiment: runs the trainer for a few gens on a copied state.
+# Public-repo only; no secrets (code and state come from release assets; GITHUB_TOKEN moves them).
+name: xit-ab
+run-name: ${{ inputs.asset_out }}
+on:
+  workflow_dispatch:
+    inputs:
+      code: { description: "code tarball asset on xit-jobs", required: true }
+      state: { description: "state tarball asset on xit-jobs", required: true }
+      asset_out: { description: "output asset name", required: true }
+      gens: { description: "generations", default: "3" }
+      minutes: { description: "trainer time cap", default: "320" }
+      flags: { description: "extra trainer flags", default: "" }
+permissions:
+  contents: write
+jobs:
+  arm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.22.1" }
+      - name: run arm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/w"; mkdir -p "$W/logs"
+          gh release download xit-jobs -p "${{ inputs.code }}" -D "$RUNNER_TEMP"
+          gh release download xit-jobs -p "${{ inputs.state }}" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/${{ inputs.code }}" -C "$W"
+          tar -xzf "$RUNNER_TEMP/${{ inputs.state }}" -C "$W"
+          node xit/scripts/ab-run.mjs "$W" "$RUNNER_TEMP/${{ inputs.asset_out }}" "${{ inputs.gens }}" "${{ inputs.minutes }}" ${{ inputs.flags }}
+          gh release upload xit-jobs "$RUNNER_TEMP/${{ inputs.asset_out }}" --clobber
