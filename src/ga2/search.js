@@ -1,3 +1,4 @@
+import { LIE_GENE_MAX } from "../strategy/oppread.js";
 import { gauss, clamp, genesOf, layoutOf } from "./gru.js";
 import { DEFAULT_TRAIN_BOOST, broodSigma } from "./trainBoost.js";
 
@@ -36,7 +37,7 @@ export function mutate(genome, rng, opts = {}) {
   // move them), clamped to the mapped range. v3/v4 genomes draw no extra rng.
   if (L.N_READ && READ_MUT) {
     for (let k = 0; k < L.N_READ; k++) {
-      if (rng() < (opts.readRate ?? 0.3)) g[OFF.read + k] = clamp(g[OFF.read + k] + (opts.readStep ?? 0.15) * gauss(rng), -1, 2);
+      if (rng() < (opts.readRate ?? 0.3)) g[OFF.read + k] = k === 3 ? clamp(g[OFF.read + k] + (opts.lieStep ?? 0.3) * gauss(rng), -1, LIE_GENE_MAX) : clamp(g[OFF.read + k] + (opts.readStep ?? 0.15) * gauss(rng), -1, 2);
     }
   }
   return g;

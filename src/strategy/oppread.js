@@ -317,13 +317,26 @@ export function readWorldWeight(rctx, pot, handUnknown, slots) {
 }
 
 /** Gene values -> read parameters. Gene 0 (default) = off. Range [-1, 2] -> beta [-4, 8]. */
+/**
+ * Lie gene -> lie level. Gene in [0, 2] is the original linear range (lie = gene/2,
+ * up to 1 = the old "max"), unchanged for existing genomes. Above 2 it opens up
+ * exponentially (lie = e^(gene-2)) to LIE_GENE_MAX = 5.25 -> lie ~25.8, where every
+ * liar rate is saturated at 100% of its eligible moments: an open space from honest
+ * to heavy lying for evolution to explore.
+ */
+export const LIE_GENE_MAX = 5.25;
+export function lieFromGene(g) {
+  const x = Math.max(0, Math.min(LIE_GENE_MAX, g || 0));
+  return x <= 2 ? x / 2 : Math.exp(x - 2);
+}
+
 export function readParamsFromGenes(nameGene, playGene, l2Gene, lieGene = 0) {
   const c = (x) => Math.max(-1, Math.min(2, x || 0));
   return {
     betaName: 4 * c(nameGene),
     betaPlay: 4 * c(playGene),
     l2: Math.max(0, Math.min(1, l2Gene || 0)),
-    lie: Math.max(0, Math.min(2, lieGene || 0)) / 2,
+    lie: lieFromGene(lieGene),
   };
 }
 
