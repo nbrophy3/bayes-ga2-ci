@@ -11,18 +11,36 @@ import { liveTightness } from "../strategy/counts.js";
 import { encodeHistory, cardFeat, cardSlots, validNamed } from "./encode.js";
 import { G_DIM, C_DIM, HEAD, LAYOUT_V4 } from "./gru.js";
 import { lookScore, evOfPot, hiddenP } from "./look.js";
+import { exposure } from "../strategy/oppread.js";
 
 export const BELIEF_OPTS = { exactMax: 30_000, samples: 800 };
 const ALL = allCardIds();
 
 let FEAT = { G: G_DIM, C: C_DIM, L: LAYOUT_V4 };
+// Opponent-model params for the decision being built (v5 genomes only; null = off).
+let READ = null;
 
 function setFeatLayout(layout) {
   const L = layout || LAYOUT_V4;
   FEAT = { G: L.G_DIM, C: L.C_DIM, L };
 }
 
-export function beliefOf(obs, rng) {
+/** `read` = { beta, respMix } from v5 genes; absent/zero => the old uniform belief. */
+export function beliefOf(obs, rng, read = null) {
+  if (read && (read.betaName || read.betaPlay)) {
+    // Guarded: any error or non-finite posterior falls back to the plain belief for
+    // this decision and is flagged (counted per gen; the watchdog check acts on it).
+    let b = null;
+    try {
+      b = inferBelief(obs, { ...BELIEF_OPTS, rng, oppRead: read });
+    } catch {
+      b = null;
+    }
+    if (b && b.ok !== false && Number.isFinite(b.totalWeight) && b.totalWeight > 0) return b;
+    const u = inferBelief(obs, { ...BELIEF_OPTS, rng });
+    u.readError = true;
+    return u;
+  }
   return inferBelief(obs, { ...BELIEF_OPTS, rng });
 }
 
@@ -101,7 +119,31 @@ export function globalFeatures(obs, belief, match = {}) {
       for (let i = 0; i < 13; i++) g[44 + i] = askN ? (rec.askRanks[i] || 0) / askN : 0;
     }
   }
+  if (READ && FEAT.G > 60) {
+    // Opponent-model summary for the torso: active, how much reads reshaped the
+    // belief (1 - effective-sample fraction), how readable the opponent looked.
+    const rs = belief.readStats;
+    g[57] = 1;
+    g[58] = rs ? Math.max(0, Math.min(1, 1 - rs.ess)) : 0;
+    g[59] = rs ? Math.max(-1, Math.min(1, rs.meanLL)) : 0;
+    g[60] = rs ? Math.min(rs.nEvents, 20) / 20 : 0;
+  }
   return { g, map, pMap, ent };
+}
+
+const LT_MEMO = new WeakMap();
+function liveTightFn(obs) {
+  let m = LT_MEMO.get(obs);
+  if (!m) { m = new Map(); LT_MEMO.set(obs, m); }
+  return (id) => {
+    let v = m.get(id);
+    if (v === undefined) { v = liveTightness(obs, id); m.set(id, v); }
+    return v;
+  };
+}
+
+function clampUnit(v) {
+  return v < -1 ? -1 : v > 1 ? 1 : v;
 }
 
 function candX(kindHead, fill) {
@@ -133,6 +175,7 @@ function askCand(obs, belief, cardId) {
   fillCard(x, 5, cardId, obs);
   const look = lookScore(obs, belief, { type: "ask", cardId });
   x[27] = look;
+  if (READ && READ.l2) x[21] = READ.l2 * clampUnit(exposure(obs, { type: "ask", cardId }, READ.betaPlay || 1, liveTightFn(obs)) / 2);
   return { action: { type: "ask", cardId }, kind: "ask", head: HEAD.ask, x, look };
 }
 
@@ -144,6 +187,7 @@ function respondCand(obs, belief, cardId) {
   x[27] = look;
   const n = liveTightness(obs, cardId);
   x[10] = n ? 1 / n : 1;
+  if (READ && READ.l2) x[21] = READ.l2 * clampUnit(exposure(obs, { type: "respond", cardId }, READ.betaPlay || 1, liveTightFn(obs)) / 2);
   return { action: { type: "respond", cardId }, kind: "respond", head: HEAD.respond, x, look };
 }
 
@@ -156,6 +200,8 @@ function guessCand(obs, belief, stack, id, p) {
   x[12] = (obs.hand || []).length <= 1 ? 1 - p : 0;
   const look = lookScore(obs, belief, { type: "guess_card", stackId: stack.id, namedCardId: id });
   x[27] = look;
+  // Level 2: naming our own card misleads a trusting reader toward "it's in the pot".
+  if (READ && READ.l2) x[21] = READ.l2 * x[11] * Math.tanh((READ.betaName || 1) / 4);
   const kind = (obs.hand || []).includes(id) ? "card-bluff" : p < 0.6 ? "card-risky" : "card-confident";
   return { action: { type: "guess_card", stackId: stack.id, namedCardId: id }, kind, head: HEAD.guess, x, look, p };
 }
@@ -183,6 +229,7 @@ function potCand(obs, belief, cards, kind) {
   x[15] = ev.eC / 3;
   const hand = new Set(obs.hand || []);
   x[17] = cards.filter((id) => hand.has(id)).length / 3;
+  if (READ && READ.l2 && obs.phase === PHASE.POT_GUESS_FIRST) x[21] = READ.l2 * x[17] * Math.tanh((READ.betaName || 1) / 4);
   const ranks = cards.map((id) => parseCardId(id).rank);
   x[18] = new Set(ranks).size < 3 ? 1 : 0;
   const heard = obs.firstPotGuess ? new Set(obs.firstPotGuess) : null;
@@ -312,15 +359,18 @@ export function actionKey(a) {
 
 export function decisionInputs(obs, rng, match, opts = {}) {
   const prev = FEAT;
+  const prevRead = READ;
   if (opts.layout) setFeatLayout(opts.layout);
+  READ = opts.read || null;
   try {
     const events = encodeHistory(obs);
-    const belief = beliefOf(obs, rng);
+    const belief = beliefOf(obs, rng, opts.read || null);
     const { g, map, pMap } = globalFeatures(obs, belief, match);
     const { forced, cands } = candidates(obs, belief);
     return { events, glob: g, belief, map, pMap, forced, cands };
   } finally {
     FEAT = prev;
+    READ = prevRead;
   }
 }
 

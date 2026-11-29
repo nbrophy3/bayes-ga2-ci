@@ -1,9 +1,17 @@
 import { gauss, clamp, genesOf, layoutOf } from "./gru.js";
 import { DEFAULT_TRAIN_BOOST, broodSigma } from "./trainBoost.js";
 
+// Feature-off fallback for the v5 opponent-model genes: when false, mutate/crossover
+// leave them exactly as they are (zeroed by the fallback), so they stay off.
+let READ_MUT = true;
+export function setReadMutation(on) {
+  READ_MUT = Boolean(on);
+}
+
 export function mutate(genome, rng, opts = {}) {
   const g = genome instanceof Float64Array ? Float64Array.from(genome) : Float64Array.from(genome);
-  const OFF = layoutOf(g).OFF;
+  const L = layoutOf(g);
+  const OFF = L.OFF;
   const floor = opts.sigmaFloor ?? DEFAULT_TRAIN_BOOST.sigmaFloor;
   const cap = opts.sigmaCap ?? DEFAULT_TRAIN_BOOST.sigmaMutateCap;
   const logLo = Math.log(floor);
@@ -20,8 +28,17 @@ export function mutate(genome, rng, opts = {}) {
     g[OFF.logSigma] = clamp(g[OFF.logSigma] + tau * gauss(rng), logLo, logHi);
     sigma = Math.exp(g[OFF.logSigma]);
   }
+  const keepRead = L.N_READ && !READ_MUT ? Array.from(g.subarray(OFF.read, OFF.read + L.N_READ)) : null;
   for (let i = 0; i < g.length - 2; i++) if (rng() < rate) g[i] += sigma * gauss(rng);
+  if (keepRead) for (let k = 0; k < L.N_READ; k++) g[OFF.read + k] = keepRead[k];
   g[OFF.logTemp] = clamp(g[OFF.logTemp] + 0.12 * gauss(rng), Math.log(0.02), Math.log(2));
+  // v5 opponent-read genes: their own step (the weight step is too small to
+  // move them), clamped to the mapped range. v3/v4 genomes draw no extra rng.
+  if (L.N_READ && READ_MUT) {
+    for (let k = 0; k < L.N_READ; k++) {
+      if (rng() < (opts.readRate ?? 0.3)) g[OFF.read + k] = clamp(g[OFF.read + k] + (opts.readStep ?? 0.15) * gauss(rng), -1, 2);
+    }
+  }
   return g;
 }
 
@@ -37,6 +54,8 @@ export function crossover(a, b, rng) {
   }
   if (rng() < 0.5) g[OFF.logTemp] = b[OFF.logTemp];
   if (rng() < 0.5) g[OFF.logSigma] = b[OFF.logSigma];
+  const L = layoutOf(g);
+  if (L.N_READ && b.length === g.length) for (let k = 0; k < L.N_READ; k++) if (rng() < 0.5) g[OFF.read + k] = b[OFF.read + k];
   return g;
 }
 

@@ -9,7 +9,9 @@ import { chooseAction as chooseGroups, v1Choose, GROUPS_V1_SPEC, GROUPS_V2_SPEC,
 import { validResponseRanks, parseCardId } from "../cards.js";
 import { decisionInputs, featuresForAction, featuresForActionWithLayout, actionKey } from "./features.js";
 import { randomizeSuitAction } from "./equiv.js";
-import { gruForward, torsoOf, pickIndex, unpackGenome, layoutOf, activeLayout, LAYOUT_V3 } from "./gru.js";
+import { gruForward, torsoOf, pickIndex, unpackGenome, layoutOf, activeLayout, genesOf, LAYOUT_V3 } from "./gru.js";
+import { readParamsFromGenes } from "../strategy/oppread.js";
+import { liarOverride } from "./liar.js";
 import { emptyOppRec, updateOppRec } from "./oppRecord.js";
 import { playGame, regionConfig, REGION, applyGameToMatch, newMatch, trainingPayoff } from "../match.js";
 import { netChooser as r1Chooser } from "../ga/players.js";
@@ -100,14 +102,32 @@ export function record(trace, obs, c, nested = false) {
   }
 }
 
+/** Opponent-model params of a v5 genome, or null (v3/v4, or all genes off). */
+export function readOf(g) {
+  const lay = layoutOf(g);
+  if (!lay.N_READ) return null;
+  const ge = genesOf(g);
+  const r = readParamsFromGenes(ge.readNameGene, ge.readPlayGene, ge.readL2Gene, ge.lieGene);
+  return r.betaName || r.betaPlay || r.l2 || r.lie ? r : null;
+}
+
 export function netChooser(genome, match = {}, trace = null) {
   const g = genome instanceof Float64Array ? genome : unpackGenome(genome);
   const lay = layoutOf(g);
+  const read = readOf(g);
   return (state, player, rng) => {
     const obs = observe(state, player);
-    const d = decisionInputs(obs, rng, matchFor(match, player), { layout: lay });
+    const d = decisionInputs(obs, rng, matchFor(match, player), { layout: lay, read });
+    if (trace && d.belief && d.belief.readError) trace.readErrors = (trace.readErrors || 0) + 1;
     if (d.forced) return d.forced;
     if (!d.cands.length) return heuristicChooser("v1")(state, player, rng);
+    if (read && read.lie) {
+      const o = liarOverride(obs, d, rng, read.lie);
+      if (o) {
+        if (trace) { record(trace, obs, { kind: o.kind, action: o.action }); trace.liarFires = (trace.liarFires || 0) + 1; }
+        return o.action;
+      }
+    }
     let h0;
     if (match) {
       if (!match.netMem) match.netMem = {};
@@ -188,8 +208,10 @@ export function playSeries(seed, desc0, desc1, region, opts = {}) {
     const ch = chooserFor(d, matchState, traces[player], seed);
     if (pg && p === 0) {
       const obs = observe(state, p);
-      const lay = d.kind === "net" || d.type === "net" ? layoutOf(d.genome) : null;
-      const inp = decisionInputs(obs, rng, matchFor(matchState, p), { layout: lay || undefined });
+      const isNet = d.kind === "net" || d.type === "net";
+      const lay = isNet ? layoutOf(d.genome) : null;
+      const rd = isNet && lay && lay.N_READ ? readOf(d.genome instanceof Float64Array ? d.genome : unpackGenome(d.genome)) : null;
+      const inp = decisionInputs(obs, rng, matchFor(matchState, p), { layout: lay || undefined, read: rd });
       const action = ch(state, p, rng);
       if (!inp.forced && inp.cands && inp.cands.length >= 2) {
         let y = inp.cands.findIndex((c) => actionKey(c.action) === actionKey(action));

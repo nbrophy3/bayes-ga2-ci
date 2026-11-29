@@ -10,7 +10,7 @@ import { E_IN } from "./encode.js";
 
 export const HEAD = { ask: 0, respond: 1, guess: 2, pot: 3 };
 
-export function makeLayout({ version, H, G_DIM, C_DIM, T_DIM, HEAD_H, N_HEADS }) {
+export function makeLayout({ version, H, G_DIM, C_DIM, T_DIM, HEAD_H, N_HEADS, N_READ = 0 }) {
   const GRU_LEN = 3 * (H * E_IN + H * H + H);
   const TORSO_LEN = T_DIM * (H + G_DIM) + T_DIM;
   const VALUE_LEN = T_DIM + 1;
@@ -20,8 +20,11 @@ export function makeLayout({ version, H, G_DIM, C_DIM, T_DIM, HEAD_H, N_HEADS })
     torso: GRU_LEN,
     value: GRU_LEN + TORSO_LEN,
     heads: GRU_LEN + TORSO_LEN + VALUE_LEN,
-    logTemp: GRU_LEN + TORSO_LEN + VALUE_LEN + N_HEADS * ONE_HEAD,
-    logSigma: GRU_LEN + TORSO_LEN + VALUE_LEN + N_HEADS * ONE_HEAD + 1,
+    // Opponent-read genes (v5 only) sit before logTemp/logSigma so "last two
+    // genes are temp/sigma" stays true for mutate/crossover.
+    read: GRU_LEN + TORSO_LEN + VALUE_LEN + N_HEADS * ONE_HEAD,
+    logTemp: GRU_LEN + TORSO_LEN + VALUE_LEN + N_HEADS * ONE_HEAD + N_READ,
+    logSigma: GRU_LEN + TORSO_LEN + VALUE_LEN + N_HEADS * ONE_HEAD + N_READ + 1,
   };
   return {
     version,
@@ -31,6 +34,7 @@ export function makeLayout({ version, H, G_DIM, C_DIM, T_DIM, HEAD_H, N_HEADS })
     T_DIM,
     HEAD_H,
     N_HEADS,
+    N_READ,
     E_IN,
     GRU_LEN,
     TORSO_LEN,
@@ -47,11 +51,15 @@ export const LAYOUT_V3 = makeLayout({
 export const LAYOUT_V4 = makeLayout({
   version: 4, H: 128, G_DIM: 64, C_DIM: 28, T_DIM: 48, HEAD_H: 48, N_HEADS: 4,
 });
+/** v4 + 4 opponent-model genes [betaName (guess/pot reads), betaPlay (ask/response reads), l2 (level-2 exposure gain), lie (liar seed rate)]. */
+export const LAYOUT_V5 = makeLayout({
+  version: 5, H: 128, G_DIM: 64, C_DIM: 28, T_DIM: 48, HEAD_H: 48, N_HEADS: 4, N_READ: 4,
+});
 
 let ACTIVE = LAYOUT_V4;
 
 export function setActiveLayout(lay) {
-  ACTIVE = lay && lay.version === 3 ? LAYOUT_V3 : LAYOUT_V4;
+  ACTIVE = lay && lay.version === 3 ? LAYOUT_V3 : lay && lay.version === 5 ? LAYOUT_V5 : LAYOUT_V4;
   return ACTIVE;
 }
 export function activeLayout() {
@@ -62,11 +70,12 @@ export function layoutOf(g) {
   const n = g && g.length;
   if (n === LAYOUT_V3.GENOME_LEN) return LAYOUT_V3;
   if (n === LAYOUT_V4.GENOME_LEN) return LAYOUT_V4;
+  if (n === LAYOUT_V5.GENOME_LEN) return LAYOUT_V5;
   return ACTIVE;
 }
 
 export function isKnownGenomeLen(n) {
-  return n === LAYOUT_V3.GENOME_LEN || n === LAYOUT_V4.GENOME_LEN;
+  return n === LAYOUT_V3.GENOME_LEN || n === LAYOUT_V4.GENOME_LEN || n === LAYOUT_V5.GENOME_LEN;
 }
 
 // Default exports are the v4 layout so new genomes and tests use v4.
@@ -87,11 +96,35 @@ export function clamp(v, lo, hi) {
 }
 
 export function genesOf(g) {
-  const off = layoutOf(g).OFF;
+  const L = layoutOf(g);
+  const off = L.OFF;
   return {
     temp: Math.exp(clamp(g[off.logTemp], Math.log(0.02), Math.log(2))),
     sigma: Math.exp(clamp(g[off.logSigma], Math.log(0.002), Math.log(0.4))),
+    readNameGene: L.N_READ ? g[off.read] : 0,
+    readPlayGene: L.N_READ > 1 ? g[off.read + 1] : 0,
+    readL2Gene: L.N_READ > 2 ? g[off.read + 2] : 0,
+    lieGene: L.N_READ > 3 ? g[off.read + 3] : 0,
   };
+}
+
+/** Gradient-trained prefix: every weight, never temp/sigma or the v5 opponent-model genes. */
+export function trainableLen(g) {
+  const L = layoutOf(g);
+  return L.N_READ ? L.OFF.read : g.length - 2;
+}
+
+/** v4 -> v5: copy every weight, read genes = 0 (off => identical play). */
+export function mapV4toV5(src) {
+  if (!src) return src;
+  if (src.length === LAYOUT_V5.GENOME_LEN) return Float64Array.from(src);
+  if (src.length !== LAYOUT_V4.GENOME_LEN) throw new Error(`mapV4toV5: bad length ${src.length}`);
+  const S = LAYOUT_V4, D = LAYOUT_V5;
+  const g = new Float64Array(D.GENOME_LEN);
+  for (let i = 0; i < S.OFF.logTemp; i++) g[i] = src[i];
+  g[D.OFF.logTemp] = src[S.OFF.logTemp];
+  g[D.OFF.logSigma] = src[S.OFF.logSigma];
+  return g;
 }
 
 export function gauss(rng) {
@@ -334,7 +367,7 @@ export function trainStep(g, batch, opts = {}) {
   const grad = new Float64Array(g.length);
   for (const d of batch) accumulate(g, d, grad, opts);
   const n = batch.length || 1;
-  for (let i = 0; i < g.length - 2; i++) g[i] -= (lr * grad[i]) / n + (opts.l2 ?? 1e-6) * g[i];
+  for (let i = 0, nW = trainableLen(g); i < nW; i++) g[i] -= (lr * grad[i]) / n + (opts.l2 ?? 1e-6) * g[i];
   return g;
 }
 
@@ -342,7 +375,7 @@ export function adamTrain(g, data, rng, opts = {}) {
   const epochs = opts.epochs ?? 8;
   const lr = opts.lr ?? 0.002;
   const bs = opts.bs ?? 16;
-  const nW = g.length - 2;
+  const nW = trainableLen(g);
   const m1 = new Float64Array(nW), m2 = new Float64Array(nW);
   let t = 0;
   const idx = data.map((_, i) => i);

@@ -26,6 +26,7 @@ import { groupOfRank } from "./groups.js";
 import { potKey } from "./potkey.js";
 import { assignmentPriorWeight } from "./prior.js";
 import { remainingByRank } from "./counts.js";
+import { buildReadContext, readWorldWeight } from "./oppread.js";
 
 const DEFAULT_EXACT_MAX = 200_000;
 const DEFAULT_SAMPLES = 4000;
@@ -260,6 +261,8 @@ function estimateHiddenTree(unknown, hiddenSlots) {
  */
 export function enumerateBelief(ctx, exactMax = DEFAULT_EXACT_MAX, opts = {}) {
   const mix = opts.priorMix ?? 0;
+  const read = opts.read || null;
+  if (read) { read.sumW = 0; read.sumW2 = 0; read.n = 0; }
   const { unknown, hiddenSlots, oppUnknownHandSize, potUnknown } = ctx;
   if (unknown.length !== potUnknown + oppUnknownHandSize + hiddenSlots.length) {
     return {
@@ -308,7 +311,15 @@ export function enumerateBelief(ctx, exactMax = DEFAULT_EXACT_MAX, opts = {}) {
         const handUnknown = [];
         for (let q = 0; q < n; q++) if (!inPot[q]) handUnknown.push(rest[q]);
         if (!assignmentSatisfies(ctx, assigned, handUnknown)) return;
-        const weight = mix ? assignmentPriorWeight(ctx, assigned, handUnknown, mix) : 1;
+        let weight = mix ? assignmentPriorWeight(ctx, assigned, handUnknown, mix) : 1;
+        if (read) {
+          const rw = readWorldWeight(read.rctx, pot, handUnknown, assigned);
+          if (!(rw > 0)) return;
+          weight *= rw;
+          read.sumW += rw;
+          read.sumW2 += rw * rw;
+          read.n += 1;
+        }
         totalWeight += weight;
         addWorld(marginals, potCounts, assigned, pot, handUnknown, weight);
         nWorldsSeen += 1;
@@ -381,6 +392,12 @@ export function enumerateBelief(ctx, exactMax = DEFAULT_EXACT_MAX, opts = {}) {
  */
 export function sampleBelief(ctx, rng, nSamples = DEFAULT_SAMPLES, maxTries = null, opts = {}) {
   const mix = opts.priorMix ?? 0;
+  const read = opts.read || null;
+  if (read) { read.sumW = 0; read.sumW2 = 0; read.n = 0; }
+  // Weighted (read / prior) sampling stops on accepted count, not summed weight,
+  // so small likelihoods do not run the sampler to its try limit.
+  const byCount = Boolean(opts.countAccepted);
+  let accepted = 0;
   const { unknown, hiddenSlots, oppUnknownHandSize, potUnknown } = ctx;
   if (unknown.length !== potUnknown + oppUnknownHandSize + hiddenSlots.length) {
     return {
@@ -398,7 +415,7 @@ export function sampleBelief(ctx, rng, nSamples = DEFAULT_SAMPLES, maxTries = nu
   let tries = 0;
   const slotList = hiddenSlots;
 
-  while (totalWeight < nSamples && tries < triesLimit) {
+  while ((byCount ? accepted : totalWeight) < nSamples && tries < triesLimit) {
     tries += 1;
     const pool = shuffled(unknown, rng);
     const slots = Object.create(null);
@@ -417,7 +434,16 @@ export function sampleBelief(ctx, rng, nSamples = DEFAULT_SAMPLES, maxTries = nu
     const handUnknown = pool.slice(i + potUnknown);
     if (handUnknown.length !== oppUnknownHandSize) continue;
     if (!assignmentSatisfies(ctx, slots, handUnknown)) continue;
-    const weight = mix ? assignmentPriorWeight(ctx, slots, handUnknown, mix) : 1;
+    let weight = mix ? assignmentPriorWeight(ctx, slots, handUnknown, mix) : 1;
+    if (read) {
+      const rw = readWorldWeight(read.rctx, pot, handUnknown, slots);
+      if (!(rw > 0)) continue;
+      weight *= rw;
+      read.sumW += rw;
+      read.sumW2 += rw * rw;
+      read.n += 1;
+    }
+    accepted += 1;
     totalWeight += weight;
     addWorld(marginals, potCounts, slots, pot, handUnknown, weight);
     if (worlds.length < 800) {
@@ -464,6 +490,13 @@ export function inferBelief(obs, opts = {}) {
   const est = estimateHiddenTree(ctx.unknown, ctx.hiddenSlots);
   let result;
   const priorOpts = { priorMix: opts.priorMix ?? 0 };
+  // Opponent reads (GA2 gene-controlled). Absent or all-zero => exactly the old path.
+  const oppRead = opts.oppRead;
+  if (oppRead && (oppRead.betaName || oppRead.betaPlay)) {
+    const rctx = buildReadContext(obs, oppRead);
+    if (rctx) priorOpts.read = { rctx, sumW: 0, sumW2: 0, n: 0 };
+    priorOpts.countAccepted = true;
+  }
   if (opts.forceSample) {
     result = sampleBelief(ctx, rng, samples, opts.maxTries, priorOpts);
   } else if (opts.forceExact || est <= exactMax) {
@@ -476,6 +509,14 @@ export function inferBelief(obs, opts = {}) {
   }
   result.ctx = ctx;
   result.est = est;
+  if (priorOpts.read) {
+    // How much the reads reshaped the belief: effective-sample fraction (1 = no change)
+    // and mean log-likelihood per read opponent decision (how "readable" they looked).
+    const r = priorOpts.read;
+    const ess = r.sumW2 > 0 ? (r.sumW * r.sumW) / (r.n * r.sumW2) : 1;
+    const meanW = r.n ? r.sumW / r.n : 1;
+    result.readStats = { ess, meanLL: r.rctx.nEvents ? Math.log(Math.max(meanW, 1e-12)) / r.rctx.nEvents : 0, nEvents: r.rctx.nEvents };
+  }
   result.remaining = remainingByRank(obs);
 
   // Known cards: fill in degenerate beliefs so callers can ask about any id.
