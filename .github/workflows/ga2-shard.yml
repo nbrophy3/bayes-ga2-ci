@@ -1,6 +1,7 @@
 # Runs one GA2 eval shard. Dispatched by src/ga2/remoteTransports.js (GithubActionsTransport).
 # Public-repo only; contains no secrets (uses the job's own GITHUB_TOKEN to move release assets).
 name: ga2-shard
+run-name: ${{ inputs.asset_out }}
 on:
   workflow_dispatch:
     inputs:
