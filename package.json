@@ -1,0 +1,7 @@
+{
+  "name": "bayes-ga2-ci",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Eval shard runner for the BAYES card-game GA (training compute only)"
+}
