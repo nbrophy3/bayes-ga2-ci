@@ -68,6 +68,12 @@ export function replayFor(state, player, mapping, seed) {
       if (t === "ask") {
         if (g.phase !== PHASE.PLAYER_TURN || g.currentPlayer !== ev.player) return { ok: false, reason: "ask" };
         g = applyAction(g, { type: "ask", cardId: ev.cardId }, { check: false });
+        // The responder's number of valid answers is public (it is in every player's
+        // history): a sampled deal must reproduce it.
+        if (ev.validResponseCount != null) {
+          const mine = g.history.filter((x) => x.type === "ask" && x.stackId === ev.stackId).at(-1);
+          if (!mine || mine.validResponseCount !== ev.validResponseCount) return { ok: false, reason: "valid count" };
+        }
       } else if (t === "respond") {
         const cardId = mapping[ev.cardId] ?? ev.cardId;
         if (g.phase !== PHASE.AWAITING_RESPONSE || !g.hands[ev.player].includes(cardId)) return { ok: false, reason: "respond" };
