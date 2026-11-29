@@ -1,0 +1,28 @@
+# Runs one ExIt / league / eval job. Dispatched by the trainer box (xit/scripts/xit-ci.mjs).
+# Public-repo only; contains no secrets (uses the job's own GITHUB_TOKEN to move release assets).
+name: xit-job
+run-name: ${{ inputs.asset_out }}
+on:
+  workflow_dispatch:
+    inputs:
+      asset_in: { description: "input asset name on release xit-jobs", required: true }
+      asset_out: { description: "output asset name", required: true }
+      threads: { description: "worker threads", default: "4" }
+permissions:
+  contents: write
+jobs:
+  job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.22.1" }
+      - name: run job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download xit-jobs -p "${{ inputs.asset_in }}" -D "$RUNNER_TEMP"
+          node xit/scripts/xit-job.mjs "$RUNNER_TEMP/${{ inputs.asset_in }}" "$RUNNER_TEMP/${{ inputs.asset_out }}" "${{ inputs.threads }}"
+          gh release upload xit-jobs "$RUNNER_TEMP/${{ inputs.asset_out }}" --clobber
