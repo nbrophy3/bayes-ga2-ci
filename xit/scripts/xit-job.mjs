@@ -236,11 +236,18 @@ async function exploitJob(job, threads) {
     for (let k = 0; k < nTest; k++) tasks.push({ mi, ti, region: job.region, subject: { kind: "net", ref: `m${mi}` }, opp: { kind: "net", ref: `t${ti}` }, seed: (job.testSeedBase || 8_800_000) + ti * 10_000 + (k >> 1), startingFirst: k & 1 });
   }));
   const res = await pool(tasks, threads, "series", { genomes });
-  const tab = finals.map(() => targets.map(() => ({ w: 0, l: 0, h: 0, n: 0 })));
+  // Each cell also keeps two disjoint deal halves (by seed pair), so a per-champion "best
+  // exploiter" can be chosen on half A and reported on half B without selection bias.
+  const cell = () => ({ w: 0, l: 0, h: 0, n: 0 });
+  const tab = finals.map(() => targets.map(() => ({ ...cell(), halves: [cell(), cell()] })));
   res.forEach((r, i) => {
-    const c = tab[tasks[i].mi][tasks[i].ti];
-    c.n += 1;
-    if (r.winner === 0) c.w += 1; else if (r.house || r.winner == null) c.h += 1; else c.l += 1;
+    const t = tasks[i];
+    const c = tab[t.mi][t.ti];
+    const hc = c.halves[(t.seed - (job.testSeedBase || 8_800_000) - t.ti * 10_000) & 1];
+    for (const x of [c, hc]) {
+      x.n += 1;
+      if (r.winner === 0) x.w += 1; else if (r.house || r.winner == null) x.h += 1; else x.l += 1;
+    }
   });
   const summ = finals.map((m, mi) => {
     const rows = tab[mi];
