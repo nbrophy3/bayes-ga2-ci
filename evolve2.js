@@ -26,6 +26,7 @@ import { OPP_INFER_VERSION, migratePopsToV5, seedIslands, seedSpread, zeroReadGe
 import { migrateStateToV4, snapshotChampsToHof, writeFrozenChampsBackup } from "./src/ga2/migrateV4.js";
 import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
+import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
 import {
   applyTrainBoostConfig,
@@ -1000,7 +1001,9 @@ function injectionStep(st, rng) {
 
 /**
  * Counter league (training-only, opt-in with --counter-league; persisted on
- * st.config.counterLeague so --resume keeps it). Fitness stays match wins only.
+ * st.config.counterLeague so --resume keeps it). share / newestShare can also be
+ * updated mid-run from logs/ga2-counter-league.json at resume and every gen
+ * boundary (same idea as ga2-target-gen.txt). Fitness stays match wins only.
  *  - share of every bot's training games is played vs the counter archive (rest = normal mix)
  *  - inside that share: newestShare uniform over the newest counter of each source
  *    (xit league / in-run exploit check); the rest PFSP over the WHOLE archive,
@@ -1011,7 +1014,7 @@ function injectionStep(st, rng) {
  *    baseline on 2 validations in a row, share is halved (floor guardMinShare).
  */
 export const COUNTER_LEAGUE_DEFAULT = {
-  version: 1, share: 0.28, newestShare: 0.5, pfspPow: 2, pfspFloor: 0.05, emaAlpha: 0.35,
+  version: 1, share: 0.5, newestShare: 2 / 3, pfspPow: 2, pfspFloor: 0.05, emaAlpha: 0.35,
   measureDeals: 4, regions: ["points", "perfect"], guardDrop: 0.05, guardMinShare: 0.14,
 };
 const CL_PICKS = { total: 0, counter: 0, newest: 0 }; // per-gen sanity counter (not persisted)
@@ -1029,6 +1032,20 @@ function raiseCapFromTargetFile(st) {
       st.stopReason = null;
     }
   } catch { /* no target file */ }
+}
+const COUNTER_LEAGUE_SETTINGS_FILE = `${LOGS}ga2-counter-league.json`;
+/** Live root only. Re-read at resume and every gen boundary. */
+function applyCounterLeagueSettings(st) {
+  if (tag) return;
+  const cl = counterLeague(st);
+  if (!cl) return;
+  let req;
+  try { req = JSON.parse(readFileSync(COUNTER_LEAGUE_SETTINGS_FILE, "utf8")); }
+  catch { return; }
+  const at = new Date().toLocaleString("en-US", { timeZone: "America/Los_Angeles" }) + " PT";
+  const r = applyRequestedCounterLeagueSettings(cl, req, { gen: st.gen, at });
+  if (!r.ok) progress(`counter league settings file ignored: ${r.reason}`);
+  else if (r.changed) progress(`counter league settings from ga2-counter-league.json at gen ${st.gen}: share ${r.was.share} -> ${r.now.share}, newestShare ${r.was.newestShare} -> ${r.now.newestShare}`);
 }
 function counterLeague(st) {
   return (st && st.config && st.config.counterLeague) || null;
@@ -1916,7 +1933,7 @@ async function main() {
         smallMinCost: Number(process.env.GA2_CI_SMALL_MIN_COST || 1000),
         // Live tuning file, re-read every batch (no restart): {"remoteShare":0.93,"maxShards":20,...}
         tuneFn: () => { try { return JSON.parse(readFileSync(`${LOGS}ga2-ci-tune.json`, "utf8")); } catch { return null; } },
-        transport: ciMode === "github" ? new GithubActionsTransport({ status: ciStatus }) : new LocalProcessTransport({ workers: 1 }) })
+        transport: ciMode === "github" ? new GithubActionsTransport({ status: ciStatus, pollMs: Number(process.env.GA2_CI_POLL_MS || 15000) }) : new LocalProcessTransport({ workers: 1 }) })
     : new Pool(sug.n, { memMb: 384, cap });
   pool.onProgress = () => green("task");
   progress(`pool start workers=${sug.n} cap=${cap} ram=${sug.avail.toFixed(0)}MB (grows back when MemAvailable >= ${pool.growMb} MB)`);
@@ -1938,7 +1955,7 @@ async function main() {
       save(st);
       writeShortSummary(st);
     }
-    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); }
+    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); applyCounterLeagueSettings(st); }
     if (flag("--exploit-check-now")) {
       // Offline optimality probe on an isolated copy of the checkpoint (never the live state).
       if (STATE_DIR === ROOT + "ga2-state/") throw new Error("--exploit-check-now needs an isolated --state-dir");
@@ -1981,6 +1998,7 @@ async function main() {
     injectionStep(st, rng);
     const genTimes = [];
     while (!st.done && st.gen < st.maxGen) {
+      applyCounterLeagueSettings(st);
       if (st.gen > 0) injectionStep(st, rng);
       const ram = await pool.checkRam();
       st.workers = ram.workers;
