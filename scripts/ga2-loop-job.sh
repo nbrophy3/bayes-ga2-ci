@@ -56,7 +56,7 @@ publish() {  # after a saved gen: upload state + logs, then move latest.json
   s="state-gen$g.tar.gz"; l="logs-gen$g.tar.gz"
   local files=(ga2-state/ckpt.json) x
   for x in ga2-state/inject ga2-state/clones2 ga2-state/*.json ga2-state/*.sent ga2-state/oppinfer-enable; do
-    [[ -e "$x" && "$x" != ga2-state/ckpt.json ]] && files+=("$x")
+    [[ -e "$x" && "$x" != ga2-state/ckpt.json && "$x" != ga2-state/archive-* ]] && files+=("$x")
   done
   tar -czf "$DL/$s" "${files[@]}"
   tar -czf "$DL/$l" $(ls logs/ga2-progress.log logs/ga2-status.txt logs/ga2-summary.md logs/ga2-counter-holds.jsonl logs/ga2-oppinfer-status.json \
@@ -72,7 +72,7 @@ publish() {  # after a saved gen: upload state + logs, then move latest.json
   gh release view "$REL" --json assets -q '.assets[].name' | grep -E '^(state|logs)-gen[0-9]+\.tar\.gz$' | sed -E 's/^(state|logs)-gen([0-9]+).*/\2 &/' \
     | sort -n | awk -v keep=$((g-3)) '$1<keep{print $2}' | while read -r old; do gh release delete-asset "$REL" "$old" -y >/dev/null 2>&1 || true; done
   rm -f "$DL/$s" "$DL/$l"
-  say "published gen $g (state $sha)"
+  say "published gen $g (state $sha) | api $(gh api rate_limit -q '.resources.core | "\(.remaining)/\(.limit)"' 2>/dev/null || echo ?)"
 }
 
 sync_inputs
@@ -80,7 +80,7 @@ TG=$(target_gen)
 REMAIN=$(( TG - GEN0 ))
 if [[ "$REMAIN" -le 0 ]]; then say "gen $GEN0 >= target $TG: nothing to run (box raises the target to continue)"; exit 0; fi
 
-export GA2_CI=github GA2_CI_REPO="$GITHUB_REPOSITORY" GA2_CI_TOKEN="$GH_TOKEN" GA2_MAX_WORKERS=4 GA2_FALLBACK=0 GA2_NO_WD_RESPAWN=1
+export GA2_CI=github GA2_CI_REPO="$GITHUB_REPOSITORY" GA2_CI_TOKEN="$GH_TOKEN" GA2_MAX_WORKERS=4 GA2_FALLBACK=0 GA2_NO_WD_RESPAWN=1 GA2_CI_POLL_MS=30000
 node --max-old-space-size=8192 evolve2.js --resume --gens "$REMAIN" --workers 4 --train-v3 --train-v4 --counter-league > "$RUNNER_TEMP/evolve2.out" 2>&1 &
 EVO=$!
 say "evolve2 pid $EVO: --resume --gens $REMAIN --workers 4 --train-v3 --train-v4 --counter-league (target $TG)"
