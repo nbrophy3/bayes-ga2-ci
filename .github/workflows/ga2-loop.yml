@@ -1,0 +1,30 @@
+# GA2 training loop on GitHub Actions: each run resumes the GA from the latest checkpoint on release
+# ga2-loop, trains ~5 h (publishing after every gen) and dispatches the next run.
+# Public-repo only; contains no secrets (uses the job's own GITHUB_TOKEN).
+name: ga2-loop
+run-name: ga2-loop link ${{ inputs.link }}
+on:
+  workflow_dispatch:
+    inputs:
+      link: { description: "chain link number", default: "0" }
+      fails: { description: "consecutive links without a new gen", default: "0" }
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: ga2-loop      # single writer: never two coordinators at once
+  cancel-in-progress: false
+jobs:
+  loop:
+    runs-on: ubuntu-latest   # 4 vCPU / 16 GB on public repos
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.22.1" }
+      - name: train
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINK: ${{ inputs.link }}
+          FAILS: ${{ inputs.fails }}
+        run: bash scripts/ga2-loop-job.sh
