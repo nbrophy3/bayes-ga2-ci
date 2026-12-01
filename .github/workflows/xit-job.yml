@@ -13,7 +13,7 @@ permissions:
 jobs:
   job:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,5 +24,26 @@ jobs:
         run: |
           set -euo pipefail
           gh release download xit-jobs -p "${{ inputs.asset_in }}" -D "$RUNNER_TEMP"
+          OUT_NAME="${{ inputs.asset_out }}"
+          SNAP_NAME="${OUT_NAME%.out.json.gz}.snap.json.gz"
+          SNAP="$RUNNER_TEMP/$SNAP_NAME"
+          export XIT_SNAP_PATH="$SNAP"
+          (
+            last=""
+            while true; do
+              sleep 30
+              if [[ -f "$SNAP" ]]; then
+                sum=$(cksum "$SNAP" | awk '{print $1" "$2}')
+                if [[ "$sum" != "$last" ]]; then
+                  gh release upload xit-jobs "$SNAP" --clobber || true
+                  last="$sum"
+                fi
+              fi
+            done
+          ) &
+          UPLOADER=$!
           node xit/scripts/xit-job.mjs "$RUNNER_TEMP/${{ inputs.asset_in }}" "$RUNNER_TEMP/${{ inputs.asset_out }}" "${{ inputs.threads }}"
+          kill "$UPLOADER" 2>/dev/null || true
+          wait "$UPLOADER" 2>/dev/null || true
+          if [[ -f "$SNAP" ]]; then gh release upload xit-jobs "$SNAP" --clobber || true; fi
           gh release upload xit-jobs "$RUNNER_TEMP/${{ inputs.asset_out }}" --clobber

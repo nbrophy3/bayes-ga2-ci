@@ -27,6 +27,7 @@ import { migrateStateToV4, snapshotChampsToHof, writeFrozenChampsBackup } from "
 import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
+import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
 import {
   applyTrainBoostConfig,
@@ -969,8 +970,12 @@ function applyInjections(st, rng) {
     }
     st.injections.push({ file: f, name, gen: st.gen, placed, islands, regions });
     if (!islands.length && /^xl-/.test(f)) {
-      // Counter archive keeps EVERY league counter (cloneOpps reuses names, so old ones drop out there).
-      for (const region of regions) if (region === REGION.POINTS || region === REGION.PERFECT) addCounter(st, region, { id: f.replace(/\.json$/, ""), src: "xit", gen: st.gen, genome: packGenome(g) });
+      // Active pool, upsert by stable counterId so hourly snapshots replace the previous one.
+      // Retired (beaten) counters live in the archive and are never deleted.
+      const counterId = String(spec.counterId || name || f.replace(/\.json$/, ""));
+      for (const region of regions) if (region === REGION.POINTS || region === REGION.PERFECT) {
+        upsertActive(st, region, { id: counterId, src: "xit", gen: st.gen, genome: packGenome(g), leveledOff: Boolean(spec.leveledOff), trainGen: spec.trainGen ?? null, file: f });
+      }
     }
     if (islands.length) {
       notes.push(`${name} → ${islands.join("/")} ×${copies} in ${regions.length} regions (${placed} placed) + opp pool + exploiters`);
@@ -1005,17 +1010,22 @@ function injectionStep(st, rng) {
  * updated mid-run from logs/ga2-counter-league.json at resume and every gen
  * boundary (same idea as ga2-target-gen.txt). Fitness stays match wins only.
  *  - share of every bot's training games is played vs the counter archive (rest = normal mix)
- *  - inside that share: newestShare uniform over the newest counter of each source
- *    (xit league / in-run exploit check); the rest PFSP over the WHOLE archive,
- *    weight max(floor, (1 - hold)^pow), hold = champs' EMA win rate vs that counter
- *  - every gen the 6 island champions play every archived counter (measureDeals x 2 seats,
- *    no PG) -> hold EMAs + logs/ga2-counter-holds.jsonl (newest vs archive, per counter)
+ *  - inside that share: newestShare is uniform over the ACTIVE pool (in-progress
+ *    snapshots + finished exploiters not yet beaten); if the active pool is empty,
+ *    it falls back to the newest counter of each source. The rest is PFSP over the
+ *    retired archive, weight max(floor, (1 - hold)^pow), hold = champs' EMA win rate.
+ *  - a finished exploiter stays in the active pool until champs beat it: Wilson
+ *    CI-low of the last retireGens (3) per-counter holds is >= retireCiLow (0.5).
+ *    Only then does it move to the archive (never deleted). Snapshots upsert by id.
+ *  - every gen the 6 island champions play every active + archived counter
+ *    (measureDeals x 2 seats, no PG) -> hold EMAs + logs/ga2-counter-holds.jsonl
  *  - guard: if the val mix (top-3 island mean) falls > guardDrop below its pre-league
  *    baseline on 2 validations in a row, share is halved (floor guardMinShare).
  */
 export const COUNTER_LEAGUE_DEFAULT = {
-  version: 1, share: 0.5, newestShare: 2 / 3, pfspPow: 2, pfspFloor: 0.05, emaAlpha: 0.35,
+  version: 1, share: 0.6, newestShare: 2 / 3, pfspPow: 2, pfspFloor: 0.05, emaAlpha: 0.35,
   measureDeals: 4, regions: ["points", "perfect"], guardDrop: 0.05, guardMinShare: 0.14,
+  retireCiLow: RETIRE.ciLow, retireGens: RETIRE.gens,
 };
 const CL_PICKS = { total: 0, counter: 0, newest: 0 }; // per-gen sanity counter (not persisted)
 const COUNTER_HOLDS_LOG = () => `${LOGS}ga2-counter-holds${tag}.jsonl`;
@@ -1105,7 +1115,8 @@ function applyCounterLeague(st) {
   }
   const added = seedCounterArchive(st);
   const sizes = Object.entries(st.counterArchive || {}).map(([r, a]) => `${r} ${a.length}`).join(", ");
-  progress(`counter league archive: ${sizes}${added.length ? ` (added ${added.join(" ")})` : ""}; share ${st.config.counterLeague.share}`);
+  const activeSz = Object.entries(st.counterActive || {}).map(([r, a]) => `${r} ${(a || []).length}`).join(", ");
+  progress(`counter league archive: ${sizes}${activeSz ? `; active ${activeSz}` : ""}${added.length ? ` (added ${added.join(" ")})` : ""}; share ${st.config.counterLeague.share}`);
 }
 function top3Val(rows, region) {
   const xs = rows.filter((r) => r.region === region && r.n).map((r) => r.overall).sort((a, b) => b - a).slice(0, 3);
@@ -1132,28 +1143,17 @@ function counterLeagueGuard(st, vrows) {
 }
 function pickCounter(st, region, rng) {
   const cl = counterLeague(st);
-  const arc = ((st.counterArchive || {})[region] || []);
-  if (!arc.length) return null;
-  if (rng() < cl.newestShare) {
-    const newest = [];
-    for (const src of [...new Set(arc.map((e) => e.src))]) {
-      const xs = arc.filter((e) => e.src === src);
-      newest.push(xs.reduce((a, b) => ((b.gen ?? 0) >= (a.gen ?? 0) ? b : a)));
-    }
-    CL_PICKS.newest += 1;
-    return netDesc(newest[Math.floor(rng() * newest.length)].genome);
-  }
-  const w = arc.map((e) => Math.max(cl.pfspFloor, Math.pow(1 - (e.hold == null ? 0.5 : e.hold), cl.pfspPow)));
-  let u = rng() * w.reduce((a, b) => a + b, 0);
-  for (let i = 0; i < arc.length; i++) { u -= w[i]; if (u <= 0) return netDesc(arc[i].genome); }
-  return netDesc(arc[arc.length - 1].genome);
+  const p = pickFromPools(st, region, rng, cl);
+  if (!p || !p.entry || !p.entry.genome) return null;
+  if (p.kind === "active" || p.kind === "newest") CL_PICKS.newest += 1;
+  return netDesc(p.entry.genome);
 }
 /** Every gen: the 6 island champions vs every archived counter (held fixed deals per gen, both seats, no PG). */
 async function counterLeagueMeasure(pool, st) {
   const cl = counterLeague(st);
   const out = [];
   for (const region of trainRegions(st).filter((r) => cl.regions.includes(r))) {
-    const arc = (st.counterArchive || {})[region] || [];
+    const arc = allCounters(st, region);
     if (!arc.length) continue;
     const champs = ISLANDS.map((island) => ({ island, ind: islandChampionInd(st, region, island) })).filter((c) => c.ind);
     const base = (9_700_000 + st.gen * 1000 + seedish(region)) >>> 0;
@@ -1191,6 +1191,9 @@ async function counterLeagueMeasure(pool, st) {
       perCounter: Object.fromEntries(arc.map((e, i) => [e.id, { hold: per[i].n ? per[i].wins / per[i].n : null, ema: e.hold, n: per[i].n, losses: per[i].losses, gen: e.gen, src: e.src }])),
       perChamp: Object.fromEntries(champs.map((c, i) => [c.ind.id, perChamp[i].n ? perChamp[i].wins / perChamp[i].n : null])),
     };
+    const perForRetire = arc.map((e, i) => ({ id: e.id, wins: per[i].wins, n: per[i].n, hold: per[i].n ? per[i].wins / per[i].n : null }));
+    const retired = retireBeaten(st, region, perForRetire, { ciLow: cl.retireCiLow ?? RETIRE.ciLow, gens: cl.retireGens ?? RETIRE.gens }, st.gen);
+    if (retired.length) row.retired = retired;
     try { appendFileSync(COUNTER_HOLDS_LOG(), JSON.stringify(row) + "\n"); } catch { /* ignore */ }
     out.push(row);
   }
@@ -2009,13 +2012,14 @@ async function main() {
       await phase("gate", () => promotionGates(pool, st));
       let note = "";
       if (counterLeague(st) && CL_PICKS.total) {
-        note += ` | counter-mix ${CL_PICKS.counter}/${CL_PICKS.total} picks = ${fmt(CL_PICKS.counter / CL_PICKS.total)} (newest ${CL_PICKS.newest}, archive-PFSP ${CL_PICKS.counter - CL_PICKS.newest})`;
+        const nAct = ["points", "perfect"].reduce((n, r) => n + (((st.counterActive || {})[r] || []).length), 0);
+        note += ` | counter-mix ${CL_PICKS.counter}/${CL_PICKS.total} picks = ${fmt(CL_PICKS.counter / CL_PICKS.total)} (${nAct ? "active" : "newest"} ${CL_PICKS.newest}, archive-PFSP ${CL_PICKS.counter - CL_PICKS.newest})`;
       }
       CL_PICKS.total = 0; CL_PICKS.counter = 0; CL_PICKS.newest = 0;
       if (counterLeague(st)) {
         try {
           const rows = await phase("counter-holds", () => counterLeagueMeasure(pool, st));
-          if (rows.length) note += " | counter-holds " + rows.map((r) => `${r.region} newest ${r.newest == null ? "—" : fmt(r.newest)} archive ${r.archive == null ? "—" : fmt(r.archive)} (${Object.keys(r.perCounter).length} ctr, share ${r.share})`).join(" ");
+          if (rows.length) note += " | counter-holds " + rows.map((r) => `${r.region} newest ${r.newest == null ? "—" : fmt(r.newest)} archive ${r.archive == null ? "—" : fmt(r.archive)} (${Object.keys(r.perCounter).length} ctr, share ${r.share}${r.retired && r.retired.length ? `; retired ${r.retired.join(" ")}` : ""})`).join(" ");
         } catch (e) {
           progress(`counter-holds failed: ${e && e.message ? e.message : e}`);
         }

@@ -145,3 +145,59 @@ export function wilson(k, n, z = 1.959964) {
 }
 
 export { packGenome, unpackGenome, mutate, makeRng, heuristicChooser, adamTrain, gruForward, torsoOf, valueOf };
+
+
+/** Exploiter early-stop: projected remaining gain on a smoothed running-best curve. */
+export const PLATEAU = {
+  window: 20,
+  horizon: 20,
+  gain: 0.01,       // stop when projected gain over the next 20 gens is below 1pp
+  sustain: 8,       // consecutive gens the projection must stay below the threshold
+  minGens: 24,
+  smooth: 5,
+};
+
+function runningBest(xs) {
+  let b = -Infinity;
+  return xs.map((x) => { if (x > b) b = x; return b; });
+}
+function sma(xs, k) {
+  const out = [];
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) {
+    s += xs[i];
+    if (i >= k) s -= xs[i - k];
+    out.push(s / Math.min(i + 1, k));
+  }
+  return out;
+}
+function linSlope(xs) {
+  const n = xs.length;
+  if (n < 2) return 0;
+  let sx = 0, sy = 0, sxy = 0, sxx = 0;
+  for (let i = 0; i < n; i++) { sx += i; sy += xs[i]; sxy += i * xs[i]; sxx += i * i; }
+  const d = n * sxx - sx * sx;
+  return d ? (n * sxy - sx * sy) / d : 0;
+}
+
+/** Projected gain over the next `horizon` gens from the trailing window of a running-best curve. */
+export function projectedGain(bestFits, cfg = PLATEAU) {
+  if (!bestFits.length) return { ready: false, gain: Infinity, slope: 0 };
+  const sm = sma(runningBest(bestFits), cfg.smooth);
+  if (sm.length < cfg.minGens) return { ready: false, gain: Infinity, slope: 0, n: sm.length };
+  const win = sm.slice(-Math.min(cfg.window, sm.length));
+  const slope = linSlope(win);
+  return { ready: true, gain: Math.max(0, slope * cfg.horizon), slope, n: sm.length };
+}
+
+/** True when the projection has stayed under `cfg.gain` for `cfg.sustain` consecutive gens. */
+export function plateauDecision(bestFits, cfg = PLATEAU) {
+  let streak = 0, last = projectedGain(bestFits, cfg);
+  const start = Math.max(cfg.minGens, (bestFits.length - cfg.sustain + 1));
+  for (let i = start; i <= bestFits.length; i++) {
+    last = projectedGain(bestFits.slice(0, i), cfg);
+    if (last.ready && last.gain < cfg.gain) streak += 1;
+    else streak = 0;
+  }
+  return { stop: Boolean(last.ready && streak >= cfg.sustain), streak, ...last };
+}
