@@ -29,6 +29,7 @@ import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
+import { layoutByVersion } from "./src/ga2/gru.js";
 import { PROMO_GUARD, ensureOldSample, sampleKey, guardVerdict } from "./src/ga2/promoGuards.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
 import {
@@ -402,6 +403,8 @@ function applyAndPersistRunConfig(st) {
   applyTrainV4(st);
   SELECT_FIT = v3cfg && v3cfg.selectFit === "current" ? currentFit : runningFit;
   applyOppInfer(st);
+  // Adaptive-growth side lineage (src/ga2/growth.js): new genomes follow the grown layout.
+  if (st.config && st.config.growLayout && layoutByVersion(st.config.growLayout.version)) setActiveLayout(layoutByVersion(st.config.growLayout.version));
   applyConfigToCfg(st);
   applyFallbackToCfg();
   if (st.regions) ensureLineageState(st, REGIONS, ISLANDS);

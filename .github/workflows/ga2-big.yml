@@ -1,0 +1,30 @@
+# GA2 BIG-lineage side run (adaptive capacity growth experiment). Starts only when the main ga2-loop is idle
+# (the main loop dispatches it when it ends; nothing else does) and yields to the main loop at once if it restarts.
+# Public repo only; no secrets (the job's own GITHUB_TOKEN).
+name: ga2-big
+run-name: ga2-big link ${{ inputs.link }}
+on:
+  workflow_dispatch:
+    inputs:
+      link: { description: "chain link number", default: "0" }
+      fails: { description: "consecutive links without a new gen", default: "0" }
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: ga2-big
+  cancel-in-progress: false
+jobs:
+  big:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24.22.1" }
+      - name: train big lineage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINK: ${{ inputs.link }}
+          FAILS: ${{ inputs.fails }}
+        run: bash scripts/ga2-big-job.sh
