@@ -21,6 +21,7 @@ import { CiStatus } from "./src/ga2/ciStatus.js";
 import { LocalProcessTransport, GithubActionsTransport } from "./src/ga2/remoteTransports.js";
 import { mergeEvalResults, chunkOpponents, runWithDeadline } from "./src/ga2/chunks.js";
 import { makeRng } from "./src/rng.js";
+import { saveChunked, loadChunked } from "./src/ga2/ckpt-io.js";
 import { randomGenome, unpackGenome, packGenome, copyGenome, cloneAccuracy, GENOME_LEN, mapV3toV4, setActiveLayout, LAYOUT_V3, LAYOUT_V4, LAYOUT_V5, isKnownGenomeLen } from "./src/ga2/gru.js";
 import { OPP_INFER_VERSION, migratePopsToV5, seedIslands, seedSpread, zeroReadGenes, withGenes, LIAR_OPP, LIAR_HEAVY, popSummary, summaryLine } from "./src/ga2/oppInferRun.js";
 import { migrateStateToV4, snapshotChampsToHof, writeFrozenChampsBackup } from "./src/ga2/migrateV4.js";
@@ -454,10 +455,10 @@ function ensureWatchdog() {
 
 function save(state) {
   const tmp = CKPT + ".tmp";
-  writeFileSync(tmp, JSON.stringify(state, (k, v) => {
+  saveChunked(tmp, state, (k, v) => {
     if (v instanceof Float64Array) return packGenome(v);
     return v;
-  }));
+  });
   renameSync(tmp, CKPT);
 }
 function status(line) {
@@ -480,7 +481,7 @@ function green(reason, force = false) {
 }
 
 export function loadR1(path = ROOT + "ga-state/ckpt.json") {
-  const st = JSON.parse(readFileSync(path, "utf8"));
+  const st = loadChunked(path);
   const last = (st.validations || []).at(-1);
   const champs = (last?.rows || []).map((r) => {
     const g = findGenome(st, r.id);
@@ -1888,7 +1889,7 @@ async function main() {
         progress(`winloss-reveal retirement skipped: ${err.message || err}`);
       }
     }
-    st = unpackState(JSON.parse(readFileSync(CKPT, "utf8")));
+    st = unpackState(loadChunked(CKPT));
     if (flag("--resume")) {
       // --gens N means "N more generations" (maxGen = gen + N). Without --gens,
       // raise a persisted cap that is still below DEFAULT_CAP (200) up to 200.
