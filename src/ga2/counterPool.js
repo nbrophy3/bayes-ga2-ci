@@ -84,6 +84,9 @@ export function pickFromPools(st, region, rng, cl) {
     return { kind: "active", entry: act[Math.floor(rng() * act.length)] };
   }
   if (!arc.length) return { kind: "active", entry: act[Math.floor(rng() * act.length)] };
+  // Archive-wide robust fitness (cl.pfspAll, default on): the non-priority remainder is PFSP-hard over
+  // EVERY counter (retired archive + active), weight max(floor,(1-hold)^pow), so a champ must beat all of them.
+  if (cl.pfspAll !== false && act.length) return { kind: "archive", entry: pfsp([...arc, ...act.filter((e) => !arc.some((x) => x.id === e.id))]) };
   if (!act.length && rng() < (cl.newestShare ?? 2 / 3)) {
     const newest = [];
     for (const src of [...new Set(arc.map((e) => e.src))]) {

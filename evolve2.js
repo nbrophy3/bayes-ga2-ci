@@ -29,6 +29,7 @@ import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
+import { PROMO_GUARD, ensureOldSample, sampleKey, guardVerdict } from "./src/ga2/promoGuards.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
 import {
   applyTrainBoostConfig,
@@ -644,6 +645,92 @@ function gatePending(st, region, island, best, kind, extra = {}) {
  * the pop) becomes champion; for "exploiter" / "cross" a copy is inserted
  * (replacing the weakest non-elite) and becomes the island champion.
  */
+function promoGuardOn(st) {
+  const cl = counterLeague(st);
+  return Boolean(cl && cl.promoGuard !== false);
+}
+/**
+ * (B)+(D) for gate winners. One pool.run for the challengers plus any champions not cached yet.
+ * old-counter sample + deals are fixed (same deals for challenger and champion), handmade mix = valSeeds x PROMO_GUARD.valScale
+ * on seeds disjoint from validate(). Returns Map(pending -> verdict).
+ */
+async function promoGuards(pool, st, cands) {
+  const cl = counterLeague(st);
+  const out = new Map();
+  st.promoGuardCache = st.promoGuardCache || {};
+  const jobs = []; // {key, p, who: "ch"|"ck", region, genome, which: "old"|"val"}
+  const tasks = [], owner = [];
+  const regionInfo = {};
+  for (const p of cands) {
+    if (!(cl.regions || []).includes(p.region)) continue;
+    if (!regionInfo[p.region]) {
+      const ids = ensureOldSample(cl, st, p.region, allCounters);
+      const byId = new Map(allCounters(st, p.region).map((e) => [e.id, e]));
+      regionInfo[p.region] = { ids, key: sampleKey(ids), counters: ids.map((id) => byId.get(id)).filter(Boolean) };
+    }
+  }
+  const mkOpps = (region, which) => {
+    const opps = [];
+    if (which === "old") {
+      const base = 6_300_000 + seedish(region);
+      for (const e of regionInfo[region].counters) for (let k = 0; k < PROMO_GUARD.oldDeals; k++) for (const sf of [0, 1]) opps.push({ desc: netDesc(e.genome), seeds: [base + k], startingFirst: sf });
+    } else {
+      let base = 6_500_000 + seedish(region);
+      for (const [name, n] of Object.entries(CFG.valSeeds)) {
+        for (let i = 0; i < n * PROMO_GUARD.valScale; i++) for (const sf of [0, 1]) opps.push({ desc: { kind: name }, seeds: [base + i], startingFirst: sf });
+        base += 1000;
+      }
+    }
+    return opps;
+  };
+  const acc = new Map(); // acc key -> [{n,wins}...] parts
+  const want = (key, region, genome, which) => {
+    if (acc.has(key)) return;
+    acc.set(key, []);
+    for (const part of chunkOpponents(mkOpps(region, which), CFG.validateChunk)) {
+      tasks.push({ op: "eval", genome: packGenome(genome), region, opponents: part, pg: false });
+      owner.push(key);
+    }
+  };
+  const cached = (p) => {
+    const isle = st.regions[p.region].islands[p.island];
+    const c = st.promoGuardCache[`${p.region}/${p.island}`];
+    return c && c.champId === isle.champion.id && c.sample === regionInfo[p.region].key && c.v === 1 ? c : null;
+  };
+  const live = cands.filter((p) => regionInfo[p.region]);
+  for (const p of live) {
+    const isle = st.regions[p.region].islands[p.island];
+    const tag = `${p.region}/${p.island}`;
+    if (regionInfo[p.region].counters.length >= 3) want(`ch:${tag}:${p.best.id}:old`, p.region, p.best.genome, "old");
+    want(`ch:${tag}:${p.best.id}:val`, p.region, p.best.genome, "val");
+    if (!cached(p)) {
+      const cg = unpackGenome(isle.champion.genome);
+      if (regionInfo[p.region].counters.length >= 3) want(`ck:${tag}:${isle.champion.id}:old`, p.region, cg, "old");
+      want(`ck:${tag}:${isle.champion.id}:val`, p.region, cg, "val");
+    }
+  }
+  const res = tasks.length ? await pool.run(tasks) : [];
+  const parts = new Map();
+  res.forEach((r, i) => { if (!parts.has(owner[i])) parts.set(owner[i], []); parts.get(owner[i]).push(r); });
+  const tot = (key) => { const m = mergeEvalResults(parts.get(key) || []); return m && m.n ? { n: m.n, wins: m.wins } : null; };
+  for (const p of live) {
+    const isle = st.regions[p.region].islands[p.island];
+    const tag = `${p.region}/${p.island}`;
+    const ch = { old: tot(`ch:${tag}:${p.best.id}:old`), val: tot(`ch:${tag}:${p.best.id}:val`) };
+    let ck = cached(p);
+    if (!ck) {
+      ck = { v: 1, champId: isle.champion.id, sample: regionInfo[p.region].key, old: tot(`ck:${tag}:${isle.champion.id}:old`), val: tot(`ck:${tag}:${isle.champion.id}:val`) };
+      st.promoGuardCache[`${p.region}/${p.island}`] = ck;
+    }
+    const verdict = guardVerdict(ch, ck);
+    out.set(p, verdict);
+    const f = (x) => (x ? `${(x.wins / x.n * 100).toFixed(1)}% n=${x.n}` : "—");
+    progress(`promo-guard gen ${st.gen} ${tag} ${p.best.id}: old-ctr ${f(ch.old)} vs champ ${f(ck.old)}; handmade ${f(ch.val)} vs champ ${f(ck.val)} -> ${verdict.blocked ? "BLOCKED " + verdict.reasons.join("; ") : "ok"}`);
+    try { appendFileSync(COUNTER_HOLDS_LOG(), JSON.stringify({ type: "promoGuard", gen: st.gen, region: p.region, island: p.island, challenger: p.best.id, champion: isle.champion.id, kind: p.kind, ch, ck: { old: ck.old, val: ck.val }, blocked: verdict.blocked, reasons: verdict.reasons }) + "\n"); } catch { /* ignore */ }
+  }
+  return out;
+}
+
 async function playPromoGates(pool, st, pending) {
   const cfg = effectiveGateCfg(st);
   if (!pending.length) return [];
@@ -676,12 +763,22 @@ async function playPromoGates(pool, st, pending) {
     }
   }
   const rows = [];
-  for (const p of pending) {
-    const gate = promoGateResult(p.wins, p.losses, {
-      threshold: cfg.promoGateThreshold,
-      minDecided: cfg.promoGateMinDecided,
-      z: cfg.promoGateZ,
-    });
+  const gates = pending.map((p) => promoGateResult(p.wins, p.losses, {
+    threshold: cfg.promoGateThreshold,
+    minDecided: cfg.promoGateMinDecided,
+    z: cfg.promoGateZ,
+  }));
+  // Promotion guards (B old-counter regression, D handmade-val drop): only for gate winners; fail open on errors.
+  const guards = new Map();
+  try {
+    const cands = pending.filter((p, i) => gates[i].promo);
+    if (cands.length && promoGuardOn(st)) for (const [p, g] of await promoGuards(pool, st, cands)) guards.set(p, g);
+  } catch (e) { progress(`promo-guard failed (promotions allowed): ${e && e.message ? e.message : e}`); }
+  for (let pi = 0; pi < pending.length; pi++) {
+    const p = pending[pi];
+    let gate = gates[pi];
+    const guard = guards.get(p);
+    if (gate.promo && guard && guard.blocked) gate = { ...gate, promo: false };
     const isle = st.regions[p.region].islands[p.island];
     if (p.adaptSigma) st.lineageAdapt[p.k] = adaptLineageSigma(st.lineageAdapt[p.k], gate.promo, cfg);
     let placedId = p.best.id;
@@ -714,7 +811,8 @@ async function playPromoGates(pool, st, pending) {
       island: p.island,
       kind: p.kind || "island",
       sourceRegion: p.sourceRegion,
-      action: gate.promo ? "promo" : "keep",
+      action: gate.promo ? "promo" : (guard && guard.blocked ? "blocked" : "keep"),
+      guard: guard ? { blocked: guard.blocked, reasons: guard.reasons } : undefined,
       id: isle.champion.id,
       challenger: placedId,
       challengerFrom: p.best.id,
@@ -1057,6 +1155,18 @@ function applyCounterLeagueSettings(st) {
   const r = applyRequestedCounterLeagueSettings(cl, req, { gen: st.gen, at });
   if (!r.ok) progress(`counter league settings file ignored: ${r.reason}`);
   else if (r.changed) progress(`counter league settings from ga2-counter-league.json at gen ${st.gen}: share ${r.was.share} -> ${r.now.share}, newestShare ${r.was.newestShare} -> ${r.now.newestShare}`);
+  // One-shot guard re-baseline (token in the file): the share guard compares val with its pre-league baseline;
+  // promotion guard D now protects the regular mix per promotion, so restart the share guard from the current val.
+  if (r.ok && req.rebaseGuard && cl.rebaseToken !== req.rebaseGuard) {
+    const lastV = (st.validations || []).at(-1);
+    if (lastV) {
+      const was = { ...(cl.valBaseline || {}) };
+      for (const region of cl.regions) { const v = top3Val(lastV.rows, region); if (v != null) cl.valBaseline = { ...(cl.valBaseline || {}), [region]: v }; }
+      cl.guardStrikes = 0;
+      cl.rebaseToken = req.rebaseGuard;
+      progress(`counter league guard re-baselined at gen ${st.gen} from val gen ${lastV.gen}: ${JSON.stringify(was)} -> ${JSON.stringify(cl.valBaseline)}`);
+    }
+  }
 }
 function counterLeague(st) {
   return (st && st.config && st.config.counterLeague) || null;
