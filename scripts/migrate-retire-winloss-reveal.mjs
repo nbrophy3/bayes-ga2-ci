@@ -16,6 +16,7 @@ import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } fro
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { REGION } from "../src/match.js";
+import { loadChunked } from "../src/ga2/ckpt-io.js";
 
 const ROOT = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const argv = process.argv.slice(2);
@@ -29,7 +30,7 @@ const ptNow = () => new Date().toLocaleString("en-US", { timeZone: "America/Los_
 export function migrateCheckpoint(stateDir = STATE_DIR, opts = {}) {
   const ckptPath = join(stateDir, "ckpt.json");
   if (!existsSync(ckptPath)) throw new Error(`missing checkpoint: ${ckptPath}`);
-  const st = JSON.parse(readFileSync(ckptPath, "utf8"));
+  const st = loadChunked(ckptPath);
   if (!st.regions) throw new Error("checkpoint has no regions");
   if (!st.regions[REGION.WINLOSS_REVEAL]) {
     return { alreadyMigrated: true, gen: st.gen };
