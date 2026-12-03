@@ -1,7 +1,12 @@
 {
-  "name": "bayes-ga2-ci",
+  "name": "bayes",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Eval shard runner for the BAYES card-game GA (training compute only)"
+  "description": "BAYES v1 \u2014 two-player hidden-information card game",
+  "scripts": {
+    "test": "node --test $(ls test/*.test.js | grep -v -E 'ci-handoff|remote-pool') && node --test --test-concurrency=1 test/ci-handoff.test.js test/remote-pool.test.js",
+    "sim": "node sim.js",
+    "bundle": "node scripts/bundle-standalone.js"
+  }
 }

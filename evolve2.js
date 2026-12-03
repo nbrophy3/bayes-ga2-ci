@@ -1337,6 +1337,15 @@ async function liveGrowth(st, genOverride = null, pool = null) {
       try { await warmStart(pool, st, e.region, e.from, e.to, req, e.gen); } catch (err) { progress(`WARMSTART ${e.region} failed (ignored, zero-init champions kept): ${err && err.message ? err.message : err}`); }
     }
   }
+  if (events.length) st.config.growth.heldCache = {};
+  if (pool && req.warmStart !== false && req.miniGen !== false) {
+    const grewNow = new Set(events.map((x) => x.region));
+    for (const region of regions) {
+      const pr = growthRegion(st, region, ISLANDS).probation;
+      if (!pr || grewNow.has(region)) continue;
+      try { await warmStart(pool, st, region, pr.from, pr.to, req, gen, true); } catch (err) { progress(`MINIGEN ${region} failed (ignored, nothing changed): ${err && err.message ? err.message : err}`); }
+    }
+  }
   const c = st.config.oppInfer;
   if (c && c.baselineSec) { // slow-gen strike baseline scales with the net size (cost ~ H^2)
     c.baselineSec0 = c.baselineSec0 || c.baselineSec;
@@ -1344,7 +1353,7 @@ async function liveGrowth(st, genOverride = null, pool = null) {
     if (nb !== c.baselineSec) { progress(`oppinfer slow-gen baseline ${c.baselineSec}s -> ${nb}s (net size cost x${(nb / c.baselineSec0).toFixed(2)})`); c.baselineSec = nb; }
   }
   try {
-    writeFileSync(GROWTH_STATUS_FILE(), JSON.stringify({ gen: st.gen, regions: Object.fromEntries(regions.map((r) => [r, growthRegion(st, r, ISLANDS)])), history: st.config.growth.history.slice(-40), request: req }, null, 1));
+    writeFileSync(GROWTH_STATUS_FILE(), JSON.stringify({ gen: st.gen, regions: Object.fromEntries(regions.map((r) => [r, growthRegion(st, r, ISLANDS)])), history: st.config.growth.history.slice(-40), miniGens: (st.config.growth.mini || []).slice(-20), request: req }, null, 1));
   } catch { /* status only */ }
 }
 
@@ -1354,8 +1363,11 @@ async function liveGrowth(st, genOverride = null, pool = null) {
  * mix (fresh seeds every round). A result is only kept per island if it beats the zero-init champion on HELD-OUT
  * counters (fixed old sample + hardest counters, other seeds) and the handmade-val guard D does not block it.
  */
-async function warmStart(pool, st, region, fromV, toV, req, gen) {
-  const W = { ...WARM, ...((req && typeof req.warmStart === "object" && req.warmStart) || {}) };
+const MINI = { rounds: 1, cands: 3, hardK: 6, hardDeals: 2, handSeeds: 1, sigmas: [0.04], frac: 0.03, heldOldDeals: 3, valScale: 1, heldHard: false, maxMinutes: 3 };
+async function warmStart(pool, st, region, fromV, toV, req, gen, mini = false) {
+  const W = { ...WARM, ...(mini ? MINI : {}), ...((req && typeof req.warmStart === "object" && req.warmStart) || {}), ...(mini && req && typeof req.miniGen === "object" && req.miniGen ? req.miniGen : {}) };
+  const gstate = st.config.growth;
+  gstate.heldCache = gstate.heldCache || {};
   const t0 = Date.now();
   const cl = counterLeague(st);
   const all = allCounters(st, region).filter((e) => e && e.genome);
@@ -1409,18 +1421,28 @@ async function warmStart(pool, st, region, fromV, toV, req, gen) {
   }
   // Held-out check: only islands that changed.
   const changed = islands.filter((i) => cur[i] !== orig[i]);
-  const heldOpps = { old: mkHard(oldC, W.heldOldDeals, 7_900_000 + seedish(region) % 50), hard: mkHard(hard, W.heldOldDeals, 7_950_000 + seedish(region) % 50) };
+  const heldOpps = { old: mkHard(oldC, W.heldOldDeals, 7_900_000 + seedish(region) % 50), hard: W.heldHard === false ? [] : mkHard(hard, W.heldOldDeals, 7_950_000 + seedish(region) % 50) };
   const valOpps = (() => { const o = []; let b = 7_700_000 + seedish(region) % 50; for (const [name, n] of Object.entries(CFG.valSeeds)) { for (let i = 0; i < n * W.valScale; i++) for (const sf of [0, 1]) o.push({ desc: { kind: name }, seeds: [b + i], startingFirst: sf }); b += 1000; } return o; })();
-  const jobs = [];
-  for (const i of changed) for (const [tagw, g] of [["b", orig[i]], ["a", cur[i]]]) { jobs.push({ key: `${i}:${tagw}:old`, genome: g, opps: heldOpps.old }, { key: `${i}:${tagw}:hard`, genome: g, opps: heldOpps.hard }, { key: `${i}:${tagw}:val`, genome: g, opps: valOpps }); }
+  const sigOf = (island) => `${st.regions[region].islands[island].champion.id}|${W.heldOldDeals}|${W.valScale}|${W.heldHard === false ? 0 : 1}|${sampleKey(oldIds)}`;
+  if (!mini) gstate.heldCache = {};
+  const jobs = [], cachedB = {};
+  for (const i of changed) {
+    const c = mini ? gstate.heldCache[`${region}/${i}`] : null;
+    const useCache = c && c.sig === sigOf(i);
+    const sides = useCache ? [["a", cur[i]]] : [["b", orig[i]], ["a", cur[i]]];
+    if (useCache) cachedB[i] = c;
+    for (const [tagw, g] of sides) { jobs.push({ key: `${i}:${tagw}:old`, genome: g, opps: heldOpps.old }); if (heldOpps.hard.length) jobs.push({ key: `${i}:${tagw}:hard`, genome: g, opps: heldOpps.hard }); jobs.push({ key: `${i}:${tagw}:val`, genome: g, opps: valOpps }); }
+  }
   const hr = jobs.length ? await run(jobs) : new Map();
+  const Z = { n: 0, wins: 0 };
+  const getR = (i, side, k) => (side === "b" && cachedB[i] ? cachedB[i][k] : hr.get(`${i}:${side}:${k}`)) || Z;
   const sum = (a, b) => ({ n: a.n + b.n, wins: a.wins + b.wins });
   const report = { islands: {}, before: { n: 0, wins: 0 }, after: { n: 0, wins: 0 }, beforeVal: { n: 0, wins: 0 }, afterVal: { n: 0, wins: 0 } };
   for (const island of islands) {
     const isle = st.regions[region].islands[island];
     if (!changed.includes(island)) { report.islands[island] = { kept: "zero-init", why: "no train-seed improvement" }; continue; }
-    const bc = sum(hr.get(`${island}:b:old`), hr.get(`${island}:b:hard`)), ac = sum(hr.get(`${island}:a:old`), hr.get(`${island}:a:hard`));
-    const bv = hr.get(`${island}:b:val`), av = hr.get(`${island}:a:val`);
+    const bc = sum(getR(island, "b", "old"), getR(island, "b", "hard")), ac = sum(getR(island, "a", "old"), getR(island, "a", "hard"));
+    const bv = getR(island, "b", "val"), av = getR(island, "a", "val");
     const gv = guardVerdict({ val: av }, { val: bv });
     const ok = rate(ac) >= rate(bc) && !gv.blocked;
     report.islands[island] = { kept: ok ? "warm" : "zero-init", counters: [Math.round(rate(bc) * 1000) / 10, Math.round(rate(ac) * 1000) / 10], val: [Math.round(rate(bv) * 1000) / 10, Math.round(rate(av) * 1000) / 10], blocked: gv.blocked ? gv.reasons : undefined };
@@ -1432,12 +1454,17 @@ async function warmStart(pool, st, region, fromV, toV, req, gen) {
       if (member) member.genome = unpackGenome(gs);
       isle.champion.genome = gs;
       if (st.promoGuardCache) delete st.promoGuardCache[`${region}/${island}`];
-    } else { report.after = sum(report.after, bc); report.afterVal = sum(report.afterVal, bv); }
+      if (mini) gstate.heldCache[`${region}/${island}`] = { sig: sigOf(island), old: getR(island, "a", "old"), hard: getR(island, "a", "hard"), val: av };
+    } else {
+      report.after = sum(report.after, bc); report.afterVal = sum(report.afterVal, bv);
+      if (mini) gstate.heldCache[`${region}/${island}`] = { sig: sigOf(island), old: getR(island, "b", "old"), hard: getR(island, "b", "hard"), val: bv };
+    }
   }
   const kept = Object.values(report.islands).filter((x) => x.kept === "warm").length;
   const ev = { gen, region, action: "warmstart", from: fromV, to: toV, kept, of: islands.length, rounds: trace.length, trace,
     heldoutCounters: [Math.round(rate(report.before) * 1000) / 10, Math.round(rate(report.after) * 1000) / 10], heldoutVal: [Math.round(rate(report.beforeVal) * 1000) / 10, Math.round(rate(report.afterVal) * 1000) / 10], islands: report.islands, seconds: Math.round((Date.now() - t0) / 1000) };
-  st.config.growth.history.push(ev);
+  if (mini) { gstate.mini = (gstate.mini || []).concat([{ ...ev, action: "minigen", islands: undefined, trace: undefined }]).slice(-60); } else st.config.growth.history.push(ev);
+  if (mini) { if (!changed.length) { progress(`MINIGEN ${region} gen ${gen}: no candidate beat the current champions on train seeds (${trace.length} round, ${ev.seconds}s)`); return ev; } progress(`MINIGEN ${region} gen ${gen}: ${kept}/${islands.length} islands improved+kept (train-seed rounds ${trace.length}); held-out counters ${ev.heldoutCounters[0]}% -> ${ev.heldoutCounters[1]}%, handmade val ${ev.heldoutVal[0]}% -> ${ev.heldoutVal[1]}% | ${ev.seconds}s`); return ev; }
   progress(`WARMSTART ${region} done: ${kept}/${islands.length} islands kept warm; held-out counters ${ev.heldoutCounters[0]}% -> ${ev.heldoutCounters[1]}% (changed islands), handmade val ${ev.heldoutVal[0]}% -> ${ev.heldoutVal[1]}% | ${ev.seconds}s`);
   return ev;
 }
