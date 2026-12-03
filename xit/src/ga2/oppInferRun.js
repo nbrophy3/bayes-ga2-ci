@@ -21,8 +21,11 @@ export const LIAR_OPP = [0, 0, 0, 2]; // opponent-pool moderate liar: champion w
 const asG = (g) => (typeof g === "string" ? unpackGenome(g) : g);
 
 export function withGenes(genome, genes) {
-  const g = mapV4toV5(asG(genome));
-  const o = LAYOUT_V5.OFF.read;
+  const src = asG(genome);
+  const L = layoutOf(src);
+  // Grown layouts (v6/v7) already carry the read genes: set them in place, never remap.
+  const g = L.N_READ ? Float64Array.from(src) : mapV4toV5(src);
+  const o = (L.N_READ ? L : LAYOUT_V5).OFF.read;
   for (let k = 0; k < 4; k++) g[o + k] = genes[k] ?? 0;
   return g;
 }
@@ -55,7 +58,7 @@ export function migratePopsToV5(st, regions, islands) {
  */
 export function jitterSeed(champ, genes, rng) {
   const g5 = withGenes(champ, genes);
-  const L = LAYOUT_V5;
+  const L = layoutOf(g5);
   const sigma = Math.exp(g5[L.OFF.logSigma]);
   const m = mutate(g5, rng, { sigma, rate: 0.08 });
   for (let k = 0; k < 4; k++) m[L.OFF.read + k] = genes[k] ?? 0;

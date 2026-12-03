@@ -56,10 +56,23 @@ export const LAYOUT_V5 = makeLayout({
   version: 5, H: 128, G_DIM: 64, C_DIM: 28, T_DIM: 48, HEAD_H: 48, N_HEADS: 4, N_READ: 4,
 });
 
+/**
+ * Adaptive-growth layouts (v5 + more hidden / head units; same inputs, same opponent-read genes).
+ * v6 = H 160 / HEAD_H 56, v7 = H 192 / HEAD_H 64 (the cap). Cost ~ H^2: 1.56x / 2.25x of v4/v5.
+ */
+export const LAYOUT_V6 = makeLayout({
+  version: 6, H: 160, G_DIM: 64, C_DIM: 28, T_DIM: 48, HEAD_H: 56, N_HEADS: 4, N_READ: 4,
+});
+export const LAYOUT_V7 = makeLayout({
+  version: 7, H: 192, G_DIM: 64, C_DIM: 28, T_DIM: 48, HEAD_H: 64, N_HEADS: 4, N_READ: 4,
+});
+const LAYOUTS = [LAYOUT_V3, LAYOUT_V4, LAYOUT_V5, LAYOUT_V6, LAYOUT_V7];
+export const layoutByVersion = (v) => LAYOUTS.find((l) => l.version === v) || null;
+
 let ACTIVE = LAYOUT_V4;
 
 export function setActiveLayout(lay) {
-  ACTIVE = lay && lay.version === 3 ? LAYOUT_V3 : lay && lay.version === 5 ? LAYOUT_V5 : LAYOUT_V4;
+  ACTIVE = (lay && layoutByVersion(lay.version)) || LAYOUT_V4;
   return ACTIVE;
 }
 export function activeLayout() {
@@ -71,11 +84,13 @@ export function layoutOf(g) {
   if (n === LAYOUT_V3.GENOME_LEN) return LAYOUT_V3;
   if (n === LAYOUT_V4.GENOME_LEN) return LAYOUT_V4;
   if (n === LAYOUT_V5.GENOME_LEN) return LAYOUT_V5;
+  if (n === LAYOUT_V6.GENOME_LEN) return LAYOUT_V6;
+  if (n === LAYOUT_V7.GENOME_LEN) return LAYOUT_V7;
   return ACTIVE;
 }
 
 export function isKnownGenomeLen(n) {
-  return n === LAYOUT_V3.GENOME_LEN || n === LAYOUT_V4.GENOME_LEN || n === LAYOUT_V5.GENOME_LEN;
+  return LAYOUTS.some((l) => l.GENOME_LEN === n);
 }
 
 // Default exports are the v4 layout so new genomes and tests use v4.
@@ -125,6 +140,58 @@ export function mapV4toV5(src) {
   g[D.OFF.logTemp] = src[S.OFF.logTemp];
   g[D.OFF.logSigma] = src[S.OFF.logSigma];
   return g;
+}
+
+/**
+ * Function-preserving growth of any genome into a larger layout with the same inputs
+ * (v4/v5 -> v6 -> v7, or v4/v5 -> v7 directly). Old weights are copied to their new
+ * positions; every NEW hidden unit and head unit gets all-zero weights and bias in and
+ * out. With h0 = 0 the new GRU units stay exactly 0 (z=.5, n=tanh(0)=0), they feed
+ * nothing into the torso/heads, and new head units output tanh(0)*0, so the grown bot's
+ * scores, hidden state (first H entries) and choices are identical to the small bot's.
+ * Opponent-read genes, temp and sigma are copied (v4 sources get read genes = 0).
+ */
+export function growGenome(src, destLayout) {
+  const S = layoutOf(src), D = destLayout;
+  if (S.version === D.version) return Float64Array.from(src);
+  if (S.E_IN !== D.E_IN || S.G_DIM !== D.G_DIM || S.C_DIM !== D.C_DIM || S.T_DIM !== D.T_DIM || S.N_HEADS !== D.N_HEADS) throw new Error("growGenome: layouts differ in more than H/HEAD_H");
+  if (D.H < S.H || D.HEAD_H < S.HEAD_H) throw new Error("growGenome: cannot shrink");
+  if (src.length !== S.GENOME_LEN) throw new Error(`growGenome: bad length ${src.length}`);
+  const dst = new Float64Array(D.GENOME_LEN);
+  const Ein = E_IN, Hs = S.H, Hd = D.H;
+  const sW = Hs * Ein, sU = Hs * Hs, sGate = sW + sU + Hs;
+  const dW = Hd * Ein, dU = Hd * Hd, dGate = dW + dU + Hd;
+  for (let gate = 0; gate < 3; gate++) {
+    const so = S.OFF.gru + gate * sGate, dgo = D.OFF.gru + gate * dGate;
+    for (let i = 0; i < Hs; i++) {
+      for (let c = 0; c < Ein; c++) dst[dgo + i * Ein + c] = src[so + i * Ein + c];
+      for (let c = 0; c < Hs; c++) dst[dgo + dW + i * Hd + c] = src[so + sW + i * Hs + c];
+      dst[dgo + dW + dU + i] = src[so + sW + sU + i];
+    }
+  }
+  const sCols = Hs + S.G_DIM, dCols = Hd + D.G_DIM;
+  for (let r = 0; r < S.T_DIM; r++) {
+    const sr = S.OFF.torso + r * sCols, dr = D.OFF.torso + r * dCols;
+    for (let c = 0; c < Hs; c++) dst[dr + c] = src[sr + c];
+    for (let c = 0; c < S.G_DIM; c++) dst[dr + Hd + c] = src[sr + Hs + c];
+    dst[D.OFF.torso + D.T_DIM * dCols + r] = src[S.OFF.torso + S.T_DIM * sCols + r];
+  }
+  for (let i = 0; i <= S.T_DIM; i++) dst[D.OFF.value + i] = src[S.OFF.value + i];
+  const inC = S.T_DIM + S.C_DIM;
+  for (let k = 0; k < S.N_HEADS; k++) {
+    const so = S.OFF.heads + k * S.ONE_HEAD, dho = D.OFF.heads + k * D.ONE_HEAD;
+    for (let r = 0; r < S.HEAD_H; r++) {
+      for (let c = 0; c < inC; c++) dst[dho + r * inC + c] = src[so + r * inC + c];
+      dst[dho + D.HEAD_H * inC + r] = src[so + S.HEAD_H * inC + r];
+    }
+    const sW2 = so + S.HEAD_H * inC + S.HEAD_H, dW2 = dho + D.HEAD_H * inC + D.HEAD_H;
+    for (let r = 0; r < S.HEAD_H; r++) dst[dW2 + r] = src[sW2 + r];
+    dst[dW2 + D.HEAD_H] = src[sW2 + S.HEAD_H];
+  }
+  for (let k = 0; k < Math.min(S.N_READ, D.N_READ); k++) dst[D.OFF.read + k] = src[S.OFF.read + k];
+  dst[D.OFF.logTemp] = src[S.OFF.logTemp];
+  dst[D.OFF.logSigma] = src[S.OFF.logSigma];
+  return dst;
 }
 
 export function gauss(rng) {

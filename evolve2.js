@@ -30,6 +30,8 @@ import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { layoutByVersion } from "./src/ga2/gru.js";
+import { growthStep, costFactor, growthRegion } from "./src/ga2/growth.js";
+import { readJsonl } from "./src/ga2/growthJudge.js";
 import { PROMO_GUARD, ensureOldSample, sampleKey, guardVerdict } from "./src/ga2/promoGuards.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
 import {
@@ -1314,6 +1316,33 @@ async function counterLeagueMeasure(pool, st) {
   return out;
 }
 
+const GROWTH_REQ_FILE = `${LOGS}ga2-growth.json`;
+const GROWTH_STATUS_FILE = () => `${LOGS}ga2-growth-status${tag}.json`;
+/** Adaptive growth at a gen boundary (live root only; request file logs/ga2-growth.json, absent = off). */
+function liveGrowth(st, genOverride = null) {
+  if (tag) return;
+  const gen = genOverride ?? st.gen;
+  let req = null;
+  try { req = JSON.parse(readFileSync(GROWTH_REQ_FILE, "utf8")); } catch { return; }
+  const cl = counterLeague(st);
+  const regions = (cl ? cl.regions : ["points", "perfect"]).filter((r) => trainRegions(st).includes(r));
+  const rows = readJsonl(COUNTER_HOLDS_LOG());
+  const lastPromo = (region) => Math.max(-1, ...ISLANDS.map((i) => (st.lineageAdapt[lineageKey(region, i)] || {}).lastPromoGen ?? -1)) || null;
+  const events = growthStep(st, rows, req, { regions, islands: ISLANDS, gen, lastPromoGen: lastPromo });
+  for (const e of events) {
+    progress(`GROWTH ${e.action} ${e.region} at gen ${e.gen}: v${e.from} -> v${e.to}${e.why ? " | " + e.why : ""}${e.diff != null ? ` | big ${(e.big.hold * 100).toFixed(1)}% vs small ${(e.small.hold * 100).toFixed(1)}%` : ""}`);
+  }
+  const c = st.config.oppInfer;
+  if (c && c.baselineSec) { // slow-gen strike baseline scales with the net size (cost ~ H^2)
+    c.baselineSec0 = c.baselineSec0 || c.baselineSec;
+    const nb = Math.round(c.baselineSec0 * costFactor(st, regions));
+    if (nb !== c.baselineSec) { progress(`oppinfer slow-gen baseline ${c.baselineSec}s -> ${nb}s (net size cost x${(nb / c.baselineSec0).toFixed(2)})`); c.baselineSec = nb; }
+  }
+  try {
+    writeFileSync(GROWTH_STATUS_FILE(), JSON.stringify({ gen: st.gen, regions: Object.fromEntries(regions.map((r) => [r, growthRegion(st, r, ISLANDS)])), history: st.config.growth.history.slice(-40), request: req }, null, 1));
+  } catch { /* status only */ }
+}
+
 function pickOpp(st, region, island, rng) {
   // Counter league: a fixed share of training games goes to the counter archive first
   // (newest counters + PFSP over every old counter); the rest uses the unchanged normal mix.
@@ -2113,6 +2142,8 @@ async function main() {
       return;
     }
     injectionStep(st, rng);
+    // Growth requested while the loop was down/restarting: apply before the first gen (st.gen = next gen to train, so the small era ends at st.gen - 1).
+    try { liveGrowth(st, st.gen - 1); } catch (e) { progress(`growth step failed (ignored): ${e && e.message ? e.message : e}`); }
     const genTimes = [];
     while (!st.done && st.gen < st.maxGen) {
       applyCounterLeagueSettings(st);
@@ -2172,6 +2203,7 @@ async function main() {
           note += ` | report ${path.replace(ROOT, "")} nash ` + (st.nashMix ? st.nashMix.labels.map((l, i) => `${fmt(st.nashMix.weights[i])}`).join("/") : "");
         }
       }
+      try { liveGrowth(st); } catch (e) { progress(`growth step failed (ignored, nothing changed this gen): ${e && e.message ? e.message : e}`); }
       // Diversity is measured on the evaluated parent/survivor set, before breeding.
       let diversityReport = null;
       try {

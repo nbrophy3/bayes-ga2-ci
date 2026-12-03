@@ -59,7 +59,7 @@ publish() {  # after a saved gen: upload state + logs, then move latest.json
     [[ -e "$x" && "$x" != ga2-state/ckpt.json && "$x" != ga2-state/archive-* ]] && files+=("$x")
   done
   tar -czf "$DL/$s" "${files[@]}"
-  tar -czf "$DL/$l" $(ls logs/ga2-progress.log logs/ga2-status.txt logs/ga2-summary.md logs/ga2-counter-holds.jsonl logs/ga2-oppinfer-status.json \
+  tar -czf "$DL/$l" $(ls logs/ga2-progress.log logs/ga2-status.txt logs/ga2-summary.md logs/ga2-counter-holds.jsonl logs/ga2-oppinfer-status.json logs/ga2-growth-status.json \
       logs/ga2-elo.md logs/ga2-clone.md logs/ga2-report-gen*.md logs/ga2-behavior-gen*.md logs/ga2-final*.md logs/ga2-*.svg logs/ga2-ci-status.json \
       logs/ga2-green.txt src/eloRatings.js 2>/dev/null)
   sha=$(sha256sum "$DL/$s" | cut -d' ' -f1)
@@ -82,7 +82,7 @@ launch_big() {  # main loop is ending without chaining: start the BIG-lineage si
 sync_inputs
 TG=$(target_gen)
 REMAIN=$(( TG - GEN0 ))
-if [[ "$REMAIN" -le 0 ]]; then say "gen $GEN0 >= target $TG: nothing to run (box raises the target to continue)"; launch_big; exit 0; fi
+if [[ "$REMAIN" -le 0 ]]; then say "gen $GEN0 >= target $TG: nothing to run (box raises the target to continue)"; exit 0; fi
 
 export GA2_CI=github GA2_CI_REPO="$GITHUB_REPOSITORY" GA2_CI_TOKEN="$GH_TOKEN" GA2_MAX_WORKERS=4 GA2_FALLBACK=0 GA2_NO_WD_RESPAWN=1 GA2_CI_POLL_MS=30000
 node --max-old-space-size=8192 evolve2.js --resume --gens "$REMAIN" --workers 4 --train-v3 --train-v4 --counter-league > "$RUNNER_TEMP/evolve2.out" 2>&1 &
@@ -109,7 +109,7 @@ say "link $LINK done: evolve2 rc=$RC, gen $GEN0 -> $GEN1"
 if [[ "$GEN1" -le "$GEN0" ]]; then FAILS=$((FAILS + 1)); else FAILS=0; fi
 fetch control.json
 if [[ "$(jq -r '.enabled' "$DL/control.json")" != "true" || "$(jq -r '.owner' "$DL/control.json")" != "ci" ]]; then say "loop disabled by the box; not chaining"; exit 0; fi
-if [[ "$GEN1" -ge "$(target_gen)" ]]; then say "target reached; not chaining (box raises the target to continue)"; launch_big; exit 0; fi
+if [[ "$GEN1" -ge "$(target_gen)" ]]; then say "target reached; not chaining (box raises the target to continue)"; exit 0; fi
 if [[ "$FAILS" -ge 3 ]]; then say "3 links in a row without a new gen; not chaining (box watchdog decides)"; exit 1; fi
 gh workflow run ga2-loop.yml -f link=$((LINK + 1)) -f fails="$FAILS"
 say "dispatched link $((LINK + 1))"
