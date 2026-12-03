@@ -30,7 +30,7 @@ import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { layoutByVersion } from "./src/ga2/gru.js";
-import { growthStep, costFactor, growthRegion } from "./src/ga2/growth.js";
+import { growthStep, costFactor, growthRegion, newUnitIndices, perturbNew, WARM } from "./src/ga2/growth.js";
 import { readJsonl } from "./src/ga2/growthJudge.js";
 import { PROMO_GUARD, ensureOldSample, sampleKey, guardVerdict } from "./src/ga2/promoGuards.js";
 import { mutate, nextGeneration, runningFit, currentFit, setReadMutation } from "./src/ga2/search.js";
@@ -1319,7 +1319,7 @@ async function counterLeagueMeasure(pool, st) {
 const GROWTH_REQ_FILE = `${LOGS}ga2-growth.json`;
 const GROWTH_STATUS_FILE = () => `${LOGS}ga2-growth-status${tag}.json`;
 /** Adaptive growth at a gen boundary (live root only; request file logs/ga2-growth.json, absent = off). */
-function liveGrowth(st, genOverride = null) {
+async function liveGrowth(st, genOverride = null, pool = null) {
   if (tag) return;
   const gen = genOverride ?? st.gen;
   let req = null;
@@ -1332,6 +1332,11 @@ function liveGrowth(st, genOverride = null) {
   for (const e of events) {
     progress(`GROWTH ${e.action} ${e.region} at gen ${e.gen}: v${e.from} -> v${e.to}${e.why ? " | " + e.why : ""}${e.diff != null ? ` | big ${(e.big.hold * 100).toFixed(1)}% vs small ${(e.small.hold * 100).toFixed(1)}%` : ""}`);
   }
+  if (pool && req.warmStart !== false) {
+    for (const e of events.filter((x) => x.action === "grow")) {
+      try { await warmStart(pool, st, e.region, e.from, e.to, req, e.gen); } catch (err) { progress(`WARMSTART ${e.region} failed (ignored, zero-init champions kept): ${err && err.message ? err.message : err}`); }
+    }
+  }
   const c = st.config.oppInfer;
   if (c && c.baselineSec) { // slow-gen strike baseline scales with the net size (cost ~ H^2)
     c.baselineSec0 = c.baselineSec0 || c.baselineSec;
@@ -1341,6 +1346,100 @@ function liveGrowth(st, genOverride = null) {
   try {
     writeFileSync(GROWTH_STATUS_FILE(), JSON.stringify({ gen: st.gen, regions: Object.fromEntries(regions.map((r) => [r, growthRegion(st, r, ISLANDS)])), history: st.config.growth.history.slice(-40), request: req }, null, 1));
   } catch { /* status only */ }
+}
+
+/**
+ * Warm start right after a zero-init grow (training-only, fitness = match wins). Old weights stay frozen; only the
+ * NEW units of each island champion are perturbed. Hill-climb vs the counters that beat the champs most + the handmade
+ * mix (fresh seeds every round). A result is only kept per island if it beats the zero-init champion on HELD-OUT
+ * counters (fixed old sample + hardest counters, other seeds) and the handmade-val guard D does not block it.
+ */
+async function warmStart(pool, st, region, fromV, toV, req, gen) {
+  const W = { ...WARM, ...((req && typeof req.warmStart === "object" && req.warmStart) || {}) };
+  const t0 = Date.now();
+  const cl = counterLeague(st);
+  const all = allCounters(st, region).filter((e) => e && e.genome);
+  if (all.length < 3) { progress(`WARMSTART ${region}: fewer than 3 counters, skipped`); return null; }
+  const idx = newUnitIndices(fromV, toV);
+  const rows = readJsonl(COUNTER_HOLDS_LOG()).filter((r) => r.type === "holds" && r.region === region).slice(-3);
+  const hb = new Map();
+  for (const r of rows) for (const [id, c] of Object.entries(r.perCounter || {})) if (c.hold != null) { const a = hb.get(id) || []; a.push(c.hold); hb.set(id, a); }
+  const ranked = all.filter((e) => hb.has(e.id)).map((e) => ({ e, h: hb.get(e.id).reduce((a, b) => a + b, 0) / hb.get(e.id).length })).sort((a, b) => a.h - b.h).slice(0, W.hardK).map((x) => x.e);
+  const hard = ranked.length ? ranked : all.slice(-W.hardK);
+  const oldIds = ensureOldSample(cl, st, region, allCounters);
+  const byId = new Map(all.map((e) => [e.id, e]));
+  const oldC = oldIds.map((id) => byId.get(id)).filter(Boolean);
+  const mkHard = (cs, deals, base) => { const o = []; for (const e of cs) for (let k = 0; k < deals; k++) for (const sf of [0, 1]) o.push({ desc: netDesc(e.genome), seeds: [base + k], startingFirst: sf }); return o; };
+  const mkHand = (per, base) => { const o = []; let b = base; for (const name of Object.keys(CFG.valSeeds)) { for (let i = 0; i < per; i++) for (const sf of [0, 1]) o.push({ desc: { kind: name }, seeds: [b + i], startingFirst: sf }); b += 1000; } return o; };
+  const run = async (jobs) => { // jobs: [{key, genome, opps}] -> Map(key -> {n,wins})
+    const tasks = [], owner = [];
+    for (const j of jobs) for (const part of chunkOpponents(j.opps, CFG.validateChunk)) { tasks.push({ op: "eval", genome: packGenome(j.genome), region, opponents: part, pg: false }); owner.push(j.key); }
+    const res = tasks.length ? await pool.run(tasks) : [];
+    const parts = new Map();
+    res.forEach((r, i) => { if (!parts.has(owner[i])) parts.set(owner[i], []); parts.get(owner[i]).push(r); });
+    const out = new Map();
+    for (const j of jobs) { const m = mergeEvalResults(parts.get(j.key) || []); out.set(j.key, m && m.n ? { n: m.n, wins: m.wins } : { n: 0, wins: 0 }); }
+    return out;
+  };
+  const rate = (x) => (x && x.n ? x.wins / x.n : 0);
+  const orig = {}, cur = {};
+  for (const island of ISLANDS) { const ch = st.regions[region].islands[island].champion; if (ch && ch.genome) { orig[island] = unpackGenome(ch.genome); cur[island] = orig[island]; } }
+  const islands = Object.keys(orig);
+  const rng = makeRng(seedish(`warm${region}`) + gen);
+  const trace = [];
+  for (let r = 0; r < W.rounds; r++) {
+    if ((Date.now() - t0) / 60000 > W.maxMinutes) { progress(`WARMSTART ${region}: time budget reached after ${r} rounds`); break; }
+    const base = 7_100_000 + r * 100 + seedish(region) % 50;
+    const opps = [...mkHard(hard, W.hardDeals, base), ...mkHand(W.handSeeds, base + 50_000)];
+    const jobs = [], candOf = {};
+    for (const island of islands) {
+      candOf[island] = [cur[island]];
+      for (let k = 0; k < W.cands; k++) candOf[island].push(perturbNew(cur[island], idx, W.sigmas[Math.min(r, W.sigmas.length - 1)], W.frac, rng));
+      candOf[island].forEach((g, k) => jobs.push({ key: `${island}:${k}`, genome: g, opps }));
+    }
+    const res = await run(jobs);
+    let acc = 0, gain = 0;
+    for (const island of islands) {
+      const sc = candOf[island].map((_, k) => rate(res.get(`${island}:${k}`)));
+      let bi = 0; for (let k = 1; k < sc.length; k++) if (sc[k] > sc[bi]) bi = k;
+      if (bi > 0 && sc[bi] > sc[0]) { cur[island] = candOf[island][bi]; acc += 1; gain += sc[bi] - sc[0]; }
+    }
+    trace.push({ round: r, accepted: acc, meanGainPp: islands.length ? Math.round((gain / islands.length) * 1000) / 10 : 0 });
+    progress(`WARMSTART ${region} round ${r + 1}/${W.rounds}: ${acc}/${islands.length} islands improved on train seeds (mean ${trace[trace.length - 1].meanGainPp}pp) ${Math.round((Date.now() - t0) / 1000)}s`);
+  }
+  // Held-out check: only islands that changed.
+  const changed = islands.filter((i) => cur[i] !== orig[i]);
+  const heldOpps = { old: mkHard(oldC, W.heldOldDeals, 7_900_000 + seedish(region) % 50), hard: mkHard(hard, W.heldOldDeals, 7_950_000 + seedish(region) % 50) };
+  const valOpps = (() => { const o = []; let b = 7_700_000 + seedish(region) % 50; for (const [name, n] of Object.entries(CFG.valSeeds)) { for (let i = 0; i < n * W.valScale; i++) for (const sf of [0, 1]) o.push({ desc: { kind: name }, seeds: [b + i], startingFirst: sf }); b += 1000; } return o; })();
+  const jobs = [];
+  for (const i of changed) for (const [tagw, g] of [["b", orig[i]], ["a", cur[i]]]) { jobs.push({ key: `${i}:${tagw}:old`, genome: g, opps: heldOpps.old }, { key: `${i}:${tagw}:hard`, genome: g, opps: heldOpps.hard }, { key: `${i}:${tagw}:val`, genome: g, opps: valOpps }); }
+  const hr = jobs.length ? await run(jobs) : new Map();
+  const sum = (a, b) => ({ n: a.n + b.n, wins: a.wins + b.wins });
+  const report = { islands: {}, before: { n: 0, wins: 0 }, after: { n: 0, wins: 0 }, beforeVal: { n: 0, wins: 0 }, afterVal: { n: 0, wins: 0 } };
+  for (const island of islands) {
+    const isle = st.regions[region].islands[island];
+    if (!changed.includes(island)) { report.islands[island] = { kept: "zero-init", why: "no train-seed improvement" }; continue; }
+    const bc = sum(hr.get(`${island}:b:old`), hr.get(`${island}:b:hard`)), ac = sum(hr.get(`${island}:a:old`), hr.get(`${island}:a:hard`));
+    const bv = hr.get(`${island}:b:val`), av = hr.get(`${island}:a:val`);
+    const gv = guardVerdict({ val: av }, { val: bv });
+    const ok = rate(ac) >= rate(bc) && !gv.blocked;
+    report.islands[island] = { kept: ok ? "warm" : "zero-init", counters: [Math.round(rate(bc) * 1000) / 10, Math.round(rate(ac) * 1000) / 10], val: [Math.round(rate(bv) * 1000) / 10, Math.round(rate(av) * 1000) / 10], blocked: gv.blocked ? gv.reasons : undefined };
+    report.before = sum(report.before, bc); report.beforeVal = sum(report.beforeVal, bv);
+    if (ok) {
+      report.after = sum(report.after, ac); report.afterVal = sum(report.afterVal, av);
+      const gs = packGenome(cur[island]);
+      const member = isle.pop.find((x) => x.id === isle.champion.id);
+      if (member) member.genome = unpackGenome(gs);
+      isle.champion.genome = gs;
+      if (st.promoGuardCache) delete st.promoGuardCache[`${region}/${island}`];
+    } else { report.after = sum(report.after, bc); report.afterVal = sum(report.afterVal, bv); }
+  }
+  const kept = Object.values(report.islands).filter((x) => x.kept === "warm").length;
+  const ev = { gen, region, action: "warmstart", from: fromV, to: toV, kept, of: islands.length, rounds: trace.length, trace,
+    heldoutCounters: [Math.round(rate(report.before) * 1000) / 10, Math.round(rate(report.after) * 1000) / 10], heldoutVal: [Math.round(rate(report.beforeVal) * 1000) / 10, Math.round(rate(report.afterVal) * 1000) / 10], islands: report.islands, seconds: Math.round((Date.now() - t0) / 1000) };
+  st.config.growth.history.push(ev);
+  progress(`WARMSTART ${region} done: ${kept}/${islands.length} islands kept warm; held-out counters ${ev.heldoutCounters[0]}% -> ${ev.heldoutCounters[1]}% (changed islands), handmade val ${ev.heldoutVal[0]}% -> ${ev.heldoutVal[1]}% | ${ev.seconds}s`);
+  return ev;
 }
 
 function pickOpp(st, region, island, rng) {
@@ -2143,7 +2242,7 @@ async function main() {
     }
     injectionStep(st, rng);
     // Growth requested while the loop was down/restarting: apply before the first gen (st.gen = next gen to train, so the small era ends at st.gen - 1).
-    try { liveGrowth(st, st.gen - 1); } catch (e) { progress(`growth step failed (ignored): ${e && e.message ? e.message : e}`); }
+    try { await liveGrowth(st, st.gen - 1, pool); } catch (e) { progress(`growth step failed (ignored): ${e && e.message ? e.message : e}`); }
     const genTimes = [];
     while (!st.done && st.gen < st.maxGen) {
       applyCounterLeagueSettings(st);
@@ -2203,7 +2302,7 @@ async function main() {
           note += ` | report ${path.replace(ROOT, "")} nash ` + (st.nashMix ? st.nashMix.labels.map((l, i) => `${fmt(st.nashMix.weights[i])}`).join("/") : "");
         }
       }
-      try { liveGrowth(st); } catch (e) { progress(`growth step failed (ignored, nothing changed this gen): ${e && e.message ? e.message : e}`); }
+      try { await liveGrowth(st, null, pool); } catch (e) { progress(`growth step failed (ignored, nothing changed this gen): ${e && e.message ? e.message : e}`); }
       // Diversity is measured on the evaluated parent/survivor set, before breeding.
       let diversityReport = null;
       try {

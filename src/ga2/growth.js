@@ -98,8 +98,18 @@ export function growthStep(st, rows, req, { regions, islands, gen, lastPromoGen 
     const ev = (e) => { const x = { gen, region, ...e }; st.config.growth.history.push(x); events.push(x); };
     if (gs.probation) {
       const pr = gs.probation;
-      if (gen >= pr.baseGen + GROWTH_LIVE.probationGens) {
-        const v = growthVerdict(rows.filter((r) => r.gen <= pr.baseGen), rows.filter((r) => r.gen > pr.baseGen), region, pr.baseGen);
+      const pg = pr.gens || GROWTH_LIVE.probationGens;
+      if (gen >= pr.baseGen + pg) {
+        // The small reference must be gens when this region really was small: skip earlier grown/rolled-back stretches.
+        const bad = [];
+        let open = null;
+        for (const h of st.config.growth.history) {
+          if (h.region !== region) continue;
+          if (h.action === "grow") open = h.gen;
+          else if ((h.action === "rollback" || h.action === "keep") && open != null) { if (h.action === "rollback") bad.push([open, h.gen]); open = null; }
+        }
+        const inBad = (g) => bad.some(([a, b]) => g > a && g <= b);
+        const v = growthVerdict(rows.filter((r) => r.gen <= pr.baseGen && !inBad(r.gen)), rows.filter((r) => r.gen > pr.baseGen), region, pr.baseGen, { ...GROWTH, probationGens: pg });
         if (v.verdict === "keep") {
           gs.probation = null; gs.lastGrowthGen = gen; dropSnapshot(st, region, islands);
           ev({ action: "keep", from: pr.from, to: pr.to, why: v.why, big: v.big, small: v.small, diff: v.diff, bound: v.bound });
@@ -122,9 +132,41 @@ export function growthStep(st, rows, req, { regions, islands, gen, lastPromoGen 
       snapshotRegion(st, region, islands);
       const r = growState(st, target, [region], islands, { mark: false });
       const from = gs.version; gs.version = target; gs.lastGrowthGen = gen;
-      gs.probation = { baseGen: gen, from, to: target };
+      gs.probation = { baseGen: gen, from, to: target, gens: Math.max(1, Math.round(Number(req.probationGens) || GROWTH_LIVE.probationGens)) };
       ev({ action: "grow", from, to: target, why, grown: r.pop + r.champs });
     }
   }
   return events;
 }
+
+/* ---------------------------------------------------------------------------------------------
+ * Warm start helpers: after a zero-init grow only the NEW units may be perturbed; old weights stay frozen.
+ * ------------------------------------------------------------------------------------------- */
+/** Indices of the genes that exist only in the bigger layout (zero after growGenome of an all-ones source). */
+export function newUnitIndices(fromVersion, toVersion) {
+  const S = layoutByVersion(fromVersion), D = layoutByVersion(toVersion);
+  if (!S || !D) throw new Error("newUnitIndices: unknown layout");
+  const g = growGenome(new Float64Array(S.GENOME_LEN).fill(1), D);
+  const out = [];
+  for (let i = 0; i < g.length; i++) if (g[i] === 0) out.push(i);
+  return Int32Array.from(out);
+}
+
+/** Copy of `g` with gaussian noise (sigma) on a random `frac` of the new-unit indices only. */
+export function perturbNew(g, idx, sigma, frac, rng) {
+  const out = Float64Array.from(g);
+  let n = 0;
+  for (let k = 0; k < idx.length; k++) {
+    if (rng() >= frac) continue;
+    let u = 0, v = 0;
+    while (u === 0) u = rng();
+    v = rng();
+    out[idx[k]] += sigma * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    n += 1;
+  }
+  if (!n && idx.length) out[idx[Math.floor(rng() * idx.length)]] += sigma;
+  return out;
+}
+
+/** Warm-start schedule (override through logs/ga2-growth.json "warmStart": {...}). */
+export const WARM = { rounds: 5, cands: 6, hardK: 8, hardDeals: 4, handSeeds: 3, sigmas: [0.10, 0.07, 0.05, 0.035, 0.025], frac: 0.03, maxMinutes: 30, heldOldDeals: 8, valScale: 4 };
