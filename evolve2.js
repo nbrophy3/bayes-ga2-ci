@@ -1363,7 +1363,8 @@ async function liveGrowth(st, genOverride = null, pool = null) {
  * mix (fresh seeds every round). A result is only kept per island if it beats the zero-init champion on HELD-OUT
  * counters (fixed old sample + hardest counters, other seeds) and the handmade-val guard D does not block it.
  */
-const MINI = { rounds: 1, cands: 3, hardK: 6, hardDeals: 2, handSeeds: 1, sigmas: [0.04], frac: 0.03, heldOldDeals: 3, valScale: 1, heldHard: false, maxMinutes: 3 };
+// Per boundary only `islandsPerGen` of the 6 islands get a mini-gen (rotating), so the extra time stays ~<=20% of a gen; every island is served every 6/islandsPerGen gens.
+const MINI = { rounds: 1, cands: 3, hardK: 5, hardDeals: 2, handSeeds: 1, sigmas: [0.04], frac: 0.03, heldOldDeals: 2, valScale: 1, heldHard: false, maxMinutes: 2, islandsPerGen: 2 };
 async function warmStart(pool, st, region, fromV, toV, req, gen, mini = false) {
   const W = { ...WARM, ...(mini ? MINI : {}), ...((req && typeof req.warmStart === "object" && req.warmStart) || {}), ...(mini && req && typeof req.miniGen === "object" && req.miniGen ? req.miniGen : {}) };
   const gstate = st.config.growth;
@@ -1395,7 +1396,8 @@ async function warmStart(pool, st, region, fromV, toV, req, gen, mini = false) {
   };
   const rate = (x) => (x && x.n ? x.wins / x.n : 0);
   const orig = {}, cur = {};
-  for (const island of ISLANDS) { const ch = st.regions[region].islands[island].champion; if (ch && ch.genome) { orig[island] = unpackGenome(ch.genome); cur[island] = orig[island]; } }
+  const rot = (() => { if (!mini || !W.islandsPerGen || W.islandsPerGen >= ISLANDS.length) return ISLANDS; const k = W.islandsPerGen, start = ((Number(gen) || 0) * k) % ISLANDS.length; return Array.from({ length: k }, (_, j) => ISLANDS[(start + j) % ISLANDS.length]); })();
+  for (const island of rot) { const ch = st.regions[region].islands[island].champion; if (ch && ch.genome) { orig[island] = unpackGenome(ch.genome); cur[island] = orig[island]; } }
   const islands = Object.keys(orig);
   const rng = makeRng(seedish(`warm${region}`) + gen);
   const trace = [];

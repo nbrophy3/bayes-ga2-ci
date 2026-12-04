@@ -34,6 +34,16 @@ export function growState(st, destVersion, regions, islands, { mark = true } = {
 /** Next size up, or null at the cap (v7: H 192). */
 export const nextLayoutVersion = (v) => (v <= 5 ? 6 : v === 6 ? 7 : null);
 
+/** How many probations for `version` this region already lost (rolled back), from the persisted history. */
+export const failedGrowths = (st, region, version) => ((st.config && st.config.growth && st.config.growth.history) || []).filter((h) => h.region === region && h.action === "rollback" && h.from === version).length;
+
+/** Auto target: next size up, but skip a size that already failed twice (e.g. v6 rolled back twice -> go straight to v7). */
+export function autoGrowTarget(st, region, version, maxV, failLimit = 2) {
+  let t = nextLayoutVersion(version);
+  while (t && t <= maxV && failedGrowths(st, region, t) >= failLimit) t = nextLayoutVersion(t);
+  return t && t <= maxV ? t : null;
+}
+
 /* ---------------------------------------------------------------------------------------------
  * Live adaptive growth on the main line (same lineage, same gen numbering, same release/loop).
  * Per region: grow v5 -> v6 -> v7 when holds are stuck (or on the owner's one-time request), keep a
@@ -126,7 +136,7 @@ export function growthStep(st, rows, req, { regions, islands, gen, lastPromoGen 
     if (wantInit) { gs.initialToken = req.initial.token; if (gs.version < Math.min(maxV, req.initial.layout || 6)) { target = Math.min(maxV, req.initial.layout || 6); why = "owner request"; } }
     if (!target && req.auto !== false && gs.version < maxV) {
       const t = growthTrigger(rows, region, { gen, lastGrowthGen: gs.lastGrowthGen, lastPromoGen: lastPromoGen(region) });
-      if (t.stuck) { target = nextLayoutVersion(gs.version); why = `holds ${t.reason} (slope ${(t.slope * 100).toFixed(2)}pp/gen, ${t.flips} flips, range ${(t.range * 100).toFixed(0)}pp)`; }
+      if (t.stuck) { target = autoGrowTarget(st, region, gs.version, maxV); why = `holds ${t.reason} (slope ${(t.slope * 100).toFixed(2)}pp/gen, ${t.flips} flips, range ${(t.range * 100).toFixed(0)}pp)`; }
     }
     if (target && target <= maxV) {
       snapshotRegion(st, region, islands);
