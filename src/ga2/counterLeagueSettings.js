@@ -31,7 +31,7 @@ export function applyRequestedCounterLeagueSettings(cl, req, { gen, at } = {}) {
 export function applyHandmadeShare(config, req) {
   if (!config || !config.oppMix || !req || req.handmadeShare == null) return { ok: true, changed: false };
   const hs = Number(req.handmadeShare);
-  if (!Number.isFinite(hs) || hs < 0.05 || hs > 0.3) return { ok: false, reason: "invalid handmadeShare" };
+  if (!Number.isFinite(hs) || hs < 0 || hs > 0.3) return { ok: false, reason: "invalid handmadeShare" };
   const m = config.oppMix;
   if (Math.abs((m.handmade ?? 0) - hs) < 1e-9) return { ok: true, changed: false };
   const delta = hs - (m.handmade ?? 0);
@@ -41,4 +41,35 @@ export function applyHandmadeShare(config, req) {
   m.handmade = Math.round(hs * 1e6) / 1e6;
   m.islandmate = Math.round(island * 1e6) / 1e6;
   return { ok: true, changed: true, was, now: { handmade: m.handmade, islandmate: m.islandmate } };
+}
+
+
+const MIX_FIXED = ["clone", "elite", "hof", "nashOrExploiter"];
+
+/**
+ * Set handmadeShare and/or pastChampShare to explicit targets; islandmate absorbs the residual
+ * so the mix still sums to 1 (islandmate floor 0.05). Idempotent and reversible:
+ *   { handmadeShare: 0.12, pastChampShare: 0 } restores the pre-change train-v4 mix.
+ * Does not touch counter share, guards, or validation.
+ */
+export function applyOppMixRequest(config, req) {
+  if (!config || !config.oppMix || !req || typeof req !== "object") return { ok: true, changed: false };
+  if (req.handmadeShare == null && req.pastChampShare == null) return { ok: true, changed: false };
+  const m = config.oppMix;
+  const other = MIX_FIXED.reduce((a, k) => a + (Number(m[k]) || 0), 0);
+  const hm = req.handmadeShare != null ? Number(req.handmadeShare) : (m.handmade ?? 0);
+  const pc = req.pastChampShare != null ? Number(req.pastChampShare) : (m.pastChamp ?? 0);
+  if (!Number.isFinite(hm) || hm < 0 || hm > 0.3) return { ok: false, reason: "invalid handmadeShare" };
+  if (!Number.isFinite(pc) || pc < 0 || pc > 0.3) return { ok: false, reason: "invalid pastChampShare" };
+  const island = 1 - other - hm - pc;
+  if (island < 0.05 - 1e-9) return { ok: false, reason: "islandmate band would drop below 0.05" };
+  const rnd = (x) => Math.round(x * 1e6) / 1e6;
+  const now = { handmade: rnd(hm), pastChamp: rnd(pc), islandmate: rnd(island) };
+  const was = { handmade: m.handmade ?? 0, pastChamp: m.pastChamp ?? 0, islandmate: m.islandmate };
+  if (Math.abs((was.handmade) - now.handmade) < 1e-9 && Math.abs((was.pastChamp) - now.pastChamp) < 1e-9 && Math.abs((was.islandmate ?? 0) - now.islandmate) < 1e-9)
+    return { ok: true, changed: false };
+  m.handmade = now.handmade;
+  m.pastChamp = now.pastChamp;
+  m.islandmate = now.islandmate;
+  return { ok: true, changed: true, was, now };
 }

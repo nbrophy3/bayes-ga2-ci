@@ -314,16 +314,18 @@ export function promoSeriesCount(region, config = {}, regionCfg) {
  */
 export function oppMixThresholds(mix = DEFAULT_TRAIN_BOOST.oppMix) {
   const hm = mix.handmade ?? 0;
-  const c = hm + (mix.clone ?? 0);
+  const p = hm + (mix.pastChamp ?? 0);
+  const c = p + (mix.clone ?? 0);
   const i = c + (mix.islandmate ?? 0);
   const e = i + (mix.elite ?? 0);
   const h = e + (mix.hof ?? 0);
-  return { handmade: hm, clone: c, islandmate: i, elite: e, hof: h, nash: 1 };
+  return { handmade: hm, pastChamp: p, clone: c, islandmate: i, elite: e, hof: h, nash: 1 };
 }
 
 export function pickOppBand(u, mix = DEFAULT_TRAIN_BOOST.oppMix) {
   const t = oppMixThresholds(mix);
   if (u < t.handmade) return "handmade";
+  if (u < t.pastChamp) return "pastChamp";
   if (u < t.clone) return "clone";
   if (u < t.islandmate) return "islandmate";
   if (u < t.elite) return "elite";

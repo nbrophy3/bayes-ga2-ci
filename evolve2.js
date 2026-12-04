@@ -27,7 +27,8 @@ import { OPP_INFER_VERSION, migratePopsToV5, seedIslands, seedSpread, zeroReadGe
 import { migrateStateToV4, snapshotChampsToHof, writeFrozenChampsBackup } from "./src/ga2/migrateV4.js";
 import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
-import { applyRequestedCounterLeagueSettings, applyHandmadeShare } from "./src/ga2/counterLeagueSettings.js";
+import { applyRequestedCounterLeagueSettings, applyHandmadeShare, applyOppMixRequest } from "./src/ga2/counterLeagueSettings.js";
+import { seedChampArchiveFromHof, snapshotCurrentChamps, pickPastChamp, recordPastChampResults } from "./src/ga2/champArchive.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { layoutByVersion } from "./src/ga2/gru.js";
 import { growthStep, costFactor, growthRegion, newUnitIndices, perturbNew, WARM } from "./src/ga2/growth.js";
@@ -1161,10 +1162,16 @@ function applyCounterLeagueSettings(st) {
   if (!r.ok) progress(`counter league settings file ignored: ${r.reason}`);
   else if (r.changed) progress(`counter league settings from ga2-counter-league.json at gen ${st.gen}: share ${r.was.share} -> ${r.now.share}, newestShare ${r.was.newestShare} -> ${r.now.newestShare}`);
   try {
-    const hm = applyHandmadeShare(st.config, req);
-    if (!hm.ok) progress(`handmadeShare ignored: ${hm.reason}`);
-    else if (hm.changed) progress(`oppMix handmade ${hm.was.handmade} -> ${hm.now.handmade}, islandmate ${hm.was.islandmate} -> ${hm.now.islandmate} at gen ${st.gen} (from ga2-counter-league.json; applies to every region)`);
-  } catch (e) { progress(`handmadeShare failed (ignored): ${e && e.message ? e.message : e}`); }
+    if (req.pastChampShare != null || (req.handmadeShare != null && Object.prototype.hasOwnProperty.call(req, "pastChampShare"))) {
+      const mx = applyOppMixRequest(st.config, req);
+      if (!mx.ok) progress(`oppMix request ignored: ${mx.reason}`);
+      else if (mx.changed) progress(`oppMix handmade ${mx.was.handmade} -> ${mx.now.handmade}, pastChamp ${mx.was.pastChamp} -> ${mx.now.pastChamp}, islandmate ${mx.was.islandmate} -> ${mx.now.islandmate} at gen ${st.gen} (from ga2-counter-league.json; applies to every region)`);
+    } else {
+      const hm = applyHandmadeShare(st.config, req);
+      if (!hm.ok) progress(`handmadeShare ignored: ${hm.reason}`);
+      else if (hm.changed) progress(`oppMix handmade ${hm.was.handmade} -> ${hm.now.handmade}, islandmate ${hm.was.islandmate} -> ${hm.now.islandmate} at gen ${st.gen} (from ga2-counter-league.json; applies to every region)`);
+    }
+  } catch (e) { progress(`oppMix request failed (ignored): ${e && e.message ? e.message : e}`); }
   // One-shot guard re-baseline (token in the file): the share guard compares val with its pre-league baseline;
   // promotion guard D now protects the regular mix per promotion, so restart the share guard from the current val.
   if (r.ok && req.rebaseGuard && cl.rebaseToken !== req.rebaseGuard) {
@@ -1503,6 +1510,15 @@ function pickOpp(st, region, island, rng) {
     }
     return { kind: HANDMADE_KINDS[Math.floor(rng() * HANDMADE_KINDS.length)] };
   }
+  if (t.pastChamp && u < t.pastChamp) {
+    // Same liar-copy rate as the old handmade band (half of the band) so opponent-model training does not disappear.
+    if (oppInferOn(st) && elites.length && rng() < (st.config.oppInfer.liarShare ?? 0.5)) {
+      const eg = elites[Math.floor(rng() * elites.length)].ind.genome;
+      return netDesc(withGenes(eg, (st.config.oppInfer.version || 1) >= 3 && rng() < 0.5 ? LIAR_HEAVY : LIAR_OPP));
+    }
+    const d = pickPastChamp(st, region, rng);
+    if (d) return d;
+  }
   if (u < t.clone && st.cloneOpps && st.cloneOpps.length) return netDesc(st.cloneOpps[Math.floor(rng() * st.cloneOpps.length)].genome);
   if (u < t.islandmate && pop.length) return netDesc(pop[Math.floor(rng() * pop.length)].genome);
   if (u < t.elite && elites.length) return netDesc(elites[Math.floor(rng() * elites.length)].ind.genome);
@@ -1564,6 +1580,7 @@ async function evalGeneration(pool, st, rng) {
     ind.evals.push(fit);
     ind.last = r;
     if (r.newGenome) ind.genome = unpackGenome(r.newGenome);
+    if (r && r.vsArchive) recordPastChampResults(st, region, r.vsArchive);
   });
 }
 
@@ -2234,7 +2251,8 @@ async function main() {
       save(st);
       writeShortSummary(st);
     }
-    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); applyCounterLeagueSettings(st); }
+    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); applyCounterLeagueSettings(st);
+      snapshotCurrentChamps(st, trainRegions(st), ISLANDS); }
     if (flag("--exploit-check-now")) {
       // Offline optimality probe on an isolated copy of the checkpoint (never the live state).
       if (STATE_DIR === ROOT + "ga2-state/") throw new Error("--exploit-check-now needs an isolated --state-dir");
@@ -2274,6 +2292,8 @@ async function main() {
         cloneOpps: (st.cloneOpps || []).length, injectedMembers: injected.length, pickCounts: counts, evalRes, gen: st.gen, maxGen: st.maxGen }));
       return;
     }
+    seedChampArchiveFromHof(st, trainRegions(st), ISLANDS, packGenome);
+    snapshotCurrentChamps(st, trainRegions(st), ISLANDS);
     injectionStep(st, rng);
     // Growth requested while the loop was down/restarting: apply before the first gen (st.gen = next gen to train, so the small era ends at st.gen - 1).
     try { await liveGrowth(st, st.gen - 1, pool); } catch (e) { progress(`growth step failed (ignored): ${e && e.message ? e.message : e}`); }

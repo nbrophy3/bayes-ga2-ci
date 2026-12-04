@@ -128,6 +128,12 @@ function evalBot(task) {
       const seat = startingFirst === 0 ? "first" : "second";
       out.seat[seat].n += 1;
       if (r.winner === 0) out.seat[seat].wins += 1;
+      if (o.desc && o.desc.archiveId) {
+        out.vsArchive = out.vsArchive || {};
+        const a = (out.vsArchive[o.desc.archiveId] = out.vsArchive[o.desc.archiveId] || { n: 0, wins: 0 });
+        a.n += 1;
+        if (r.winner === 0) a.wins += 1;
+      }
       for (const g of r.gameStats || []) {
         out.turns += g.turns;
         out.cardsCorrect += g.scores && g.scores[0] != null ? g.scores[0] : 0;
