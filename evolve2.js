@@ -27,7 +27,7 @@ import { OPP_INFER_VERSION, migratePopsToV5, seedIslands, seedSpread, zeroReadGe
 import { migrateStateToV4, snapshotChampsToHof, writeFrozenChampsBackup } from "./src/ga2/migrateV4.js";
 import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
-import { applyRequestedCounterLeagueSettings } from "./src/ga2/counterLeagueSettings.js";
+import { applyRequestedCounterLeagueSettings, applyHandmadeShare } from "./src/ga2/counterLeagueSettings.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { layoutByVersion } from "./src/ga2/gru.js";
 import { growthStep, costFactor, growthRegion, newUnitIndices, perturbNew, WARM } from "./src/ga2/growth.js";
@@ -1160,6 +1160,11 @@ function applyCounterLeagueSettings(st) {
   const r = applyRequestedCounterLeagueSettings(cl, req, { gen: st.gen, at });
   if (!r.ok) progress(`counter league settings file ignored: ${r.reason}`);
   else if (r.changed) progress(`counter league settings from ga2-counter-league.json at gen ${st.gen}: share ${r.was.share} -> ${r.now.share}, newestShare ${r.was.newestShare} -> ${r.now.newestShare}`);
+  try {
+    const hm = applyHandmadeShare(st.config, req);
+    if (!hm.ok) progress(`handmadeShare ignored: ${hm.reason}`);
+    else if (hm.changed) progress(`oppMix handmade ${hm.was.handmade} -> ${hm.now.handmade}, islandmate ${hm.was.islandmate} -> ${hm.now.islandmate} at gen ${st.gen} (from ga2-counter-league.json; applies to every region)`);
+  } catch (e) { progress(`handmadeShare failed (ignored): ${e && e.message ? e.message : e}`); }
   // One-shot guard re-baseline (token in the file): the share guard compares val with its pre-league baseline;
   // promotion guard D now protects the regular mix per promotion, so restart the share guard from the current val.
   if (r.ok && req.rebaseGuard && cl.rebaseToken !== req.rebaseGuard) {

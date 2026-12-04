@@ -21,3 +21,24 @@ export function applyRequestedCounterLeagueSettings(cl, req, { gen, at } = {}) {
   cl.settingsFromFile = { share, newestShare, gen: gen ?? null, at: at ?? null };
   return { ok: true, changed: true, was, now: { share, newestShare } };
 }
+
+/**
+ * Optional live handmade-share request (training mix only; same mix in every region, fitness stays match wins).
+ * The counter league takes `share` of games first, which dilutes the handmade band (share 0.4 -> 0.12 * 0.6 = 7.2% of games).
+ * `handmadeShare` raises the band and takes the same amount from the `islandmate` band. Idempotent, reversible
+ * (set handmadeShare back to the previous value, e.g. 0.12).
+ */
+export function applyHandmadeShare(config, req) {
+  if (!config || !config.oppMix || !req || req.handmadeShare == null) return { ok: true, changed: false };
+  const hs = Number(req.handmadeShare);
+  if (!Number.isFinite(hs) || hs < 0.05 || hs > 0.3) return { ok: false, reason: "invalid handmadeShare" };
+  const m = config.oppMix;
+  if (Math.abs((m.handmade ?? 0) - hs) < 1e-9) return { ok: true, changed: false };
+  const delta = hs - (m.handmade ?? 0);
+  const island = (m.islandmate ?? 0) - delta;
+  if (island < 0.05) return { ok: false, reason: "islandmate band would drop below 0.05" };
+  const was = { handmade: m.handmade, islandmate: m.islandmate };
+  m.handmade = Math.round(hs * 1e6) / 1e6;
+  m.islandmate = Math.round(island * 1e6) / 1e6;
+  return { ok: true, changed: true, was, now: { handmade: m.handmade, islandmate: m.islandmate } };
+}
