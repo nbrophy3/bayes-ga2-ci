@@ -29,6 +29,7 @@ import { writeBehaviorReport } from "./src/ga2/behaviorReport.js";
 import { recordDiversity } from "./src/ga2/diversity.js";
 import { applyRequestedCounterLeagueSettings, applyHandmadeShare, applyOppMixRequest } from "./src/ga2/counterLeagueSettings.js";
 import { seedChampArchiveFromHof, snapshotCurrentChamps, pickPastChamp, recordPastChampResults } from "./src/ga2/champArchive.js";
+import { staleRefresh } from "./src/ga2/staleRefresh.js";
 import { upsertActive, retireBeaten, pickFromPools, allCounters, RETIRE } from "./src/ga2/counterPool.js";
 import { layoutByVersion } from "./src/ga2/gru.js";
 import { growthStep, costFactor, growthRegion, newUnitIndices, perturbNew, WARM } from "./src/ga2/growth.js";
@@ -1150,6 +1151,21 @@ function raiseCapFromTargetFile(st) {
 }
 const COUNTER_LEAGUE_SETTINGS_FILE = `${LOGS}ga2-counter-league.json`;
 /** Live root only. Re-read at resume and every gen boundary. */
+
+const STALE_REFRESH_FILE = `${LOGS}ga2-stale-refresh.json`;
+function applyStaleRefresh(st, rng) {
+  if (tag) return;
+  let req;
+  try { req = JSON.parse(readFileSync(STALE_REFRESH_FILE, "utf8")); } catch { return; }
+  try {
+    const ev = staleRefresh(st, req, { regions: trainRegions(st), islands: ISLANDS, gen: st.gen, rng });
+    if (!ev || ev.action === "skip") return;
+    if (ev.action === "revert") { progress(`STALE-REFRESH revert at gen ${st.gen}: removed ${ev.removed} injected non-elites, sigmaAdaptCap ${ev.sigmaAdaptCap}`); return; }
+    const bits = Object.entries(ev.per || {}).map(([r, x]) => `${r} donors ${ (x.donors || []).join("+") } replaced ${x.replaced} sigma-bumped ${x.sigmaBumped}`);
+    progress(`STALE-REFRESH at gen ${ev.gen}: sigmaAdaptCap ${ev.sigmaAdaptCap.from} -> ${ev.sigmaAdaptCap.to}, injected ${ev.injected} (${bits.join("; ")}); same rule both regions`);
+  } catch (e) { progress(`STALE-REFRESH failed (ignored): ${e && e.message ? e.message : e}`); }
+}
+
 function applyCounterLeagueSettings(st) {
   if (tag) return;
   const cl = counterLeague(st);
@@ -1458,7 +1474,9 @@ async function warmStart(pool, st, region, fromV, toV, req, gen, mini = false) {
     const bc = sum(getR(island, "b", "old"), getR(island, "b", "hard")), ac = sum(getR(island, "a", "old"), getR(island, "a", "hard"));
     const bv = getR(island, "b", "val"), av = getR(island, "a", "val");
     const gv = guardVerdict({ val: av }, { val: bv });
-    const ok = rate(ac) >= rate(bc) && !gv.blocked;
+    // Mini/warm held-out val uses a smaller sample than promo-guard D, so the CI can fail open on a real drop (gen 440 perfect: 64.2% -> 59.7% was kept). Also require the raw val drop not exceed valMargin.
+    const valDropOk = !(bv && bv.n && av && av.n) || (rate(av) - rate(bv) >= -((PROMO_GUARD && PROMO_GUARD.valMargin) || 0.02));
+    const ok = rate(ac) >= rate(bc) && !gv.blocked && valDropOk;
     report.islands[island] = { kept: ok ? "warm" : "zero-init", counters: [Math.round(rate(bc) * 1000) / 10, Math.round(rate(ac) * 1000) / 10], val: [Math.round(rate(bv) * 1000) / 10, Math.round(rate(av) * 1000) / 10], blocked: gv.blocked ? gv.reasons : undefined };
     report.before = sum(report.before, bc); report.beforeVal = sum(report.beforeVal, bv);
     if (ok) {
@@ -2251,8 +2269,7 @@ async function main() {
       save(st);
       writeShortSummary(st);
     }
-    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); applyCounterLeagueSettings(st);
-      snapshotCurrentChamps(st, trainRegions(st), ISLANDS); }
+    if (st.regions && !flag("--analyze")) { applyAndPersistRunConfig(st); applyCounterLeague(st); applyCounterLeagueSettings(st); }
     if (flag("--exploit-check-now")) {
       // Offline optimality probe on an isolated copy of the checkpoint (never the live state).
       if (STATE_DIR === ROOT + "ga2-state/") throw new Error("--exploit-check-now needs an isolated --state-dir");
@@ -2300,6 +2317,8 @@ async function main() {
     const genTimes = [];
     while (!st.done && st.gen < st.maxGen) {
       applyCounterLeagueSettings(st);
+      applyStaleRefresh(st, rng);
+      snapshotCurrentChamps(st, trainRegions(st), ISLANDS);
       if (st.gen > 0) injectionStep(st, rng);
       const ram = await pool.checkRam();
       st.workers = ram.workers;
