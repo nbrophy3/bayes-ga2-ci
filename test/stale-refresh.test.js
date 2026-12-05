@@ -70,6 +70,13 @@ describe("stale refresh", () => {
     }
   });
 
+  it("a descriptive string in the revert field never triggers a revert (12/5 bug)", () => {
+    const st = mkState();
+    const ev = staleRefresh(st, { ...req, revert: "Set enabled to false and revert to true" }, base(st));
+    assert.notEqual(ev && ev.action, "revert");
+    assert.equal(st.config.sigmaAdaptCap, 0.3);
+  });
+
   it("low-diversity islands are treated as stale even if recently promoted", () => {
     const st = mkState();
     const isle = st.regions.points.islands.v1;

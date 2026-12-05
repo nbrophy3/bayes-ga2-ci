@@ -135,7 +135,7 @@ export function staleRefresh(st, req, { regions, islands, gen, rng } = {}) {
   st.config = st.config || {};
   const rec = (st.config.staleRefresh = st.config.staleRefresh || {});
 
-  if (req.revert) {
+  if (req.revert === true) { // strict: a descriptive string must never trigger a revert
     if (rec.reverted || !rec.token) return { action: "revert", skipped: "nothing to revert" };
     const cap = Number(req.sigmaAdaptCap);
     if (Number.isFinite(cap) && cap > 0) st.config.sigmaAdaptCap = cap;
